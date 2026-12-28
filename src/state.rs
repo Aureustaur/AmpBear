@@ -471,6 +471,8 @@ pub enum PlayerCommand {
     CheckReceiverStatus,
     StartReceiver {
         bitrate_kbps: u32,
+        backend: Option<String>,
+        initial_volume_pct: u8,
     },
     StopReceiver,
     RefreshSpotifyLibrary,

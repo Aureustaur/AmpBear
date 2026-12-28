@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -10,14 +11,15 @@ use crate::artwork;
 use crate::config;
 use crate::file_dialog;
 use crate::local_audio::{self, LocalAudioEngine};
-use crate::receiver::ReceiverManager;
+use crate::receiver::{ReceiverManager, ReceiverUpdate};
 use crate::spotify;
 use crate::state::{
-    ActiveBackend, PlaybackStatus, PlayerCommand, PlayerEvent, SpotifyConnectionState,
-    TrackMetadata,
+    ActiveBackend, PlaybackStatus, PlayerCommand, PlayerEvent, ReceiverStatus,
+    SpotifyConnectionState, TrackMetadata,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(1500);
+const RECEIVER_HEALTH_INTERVAL: Duration = Duration::from_millis(1500);
 const LOCAL_TICK_INTERVAL: Duration = Duration::from_millis(100);
 const POST_COMMAND_POLL_DELAY: Duration = Duration::from_millis(220);
 
@@ -25,6 +27,7 @@ const POST_COMMAND_POLL_DELAY: Duration = Duration::from_millis(220);
 pub struct WorkerBridge {
     cmd_tx: tokio_mpsc::UnboundedSender<PlayerCommand>,
     evt_rx: Receiver<PlayerEvent>,
+    receiver_pid: Arc<Mutex<Option<u32>>>,
 }
 
 impl WorkerBridge {
@@ -32,6 +35,8 @@ impl WorkerBridge {
     pub fn spawn(egui_ctx: egui::Context) -> Self {
         let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
         let (evt_tx, evt_rx) = mpsc::channel();
+        let receiver_pid = Arc::new(Mutex::new(None));
+        let worker_pid = Arc::clone(&receiver_pid);
 
         let _ = thread::Builder::new()
             .name("ampbear-worker".to_string())
@@ -51,15 +56,43 @@ impl WorkerBridge {
                     }
                 };
 
-                runtime.block_on(worker_loop(cmd_rx, evt_tx, egui_ctx));
+                runtime.block_on(worker_loop(cmd_rx, evt_tx, egui_ctx, worker_pid));
             });
 
-        Self { cmd_tx, evt_rx }
+        Self {
+            cmd_tx,
+            evt_rx,
+            receiver_pid,
+        }
     }
 
     /// Sends a command to the background worker without blocking the UI thread.
     pub fn send(&self, cmd: PlayerCommand) {
         let _ = self.cmd_tx.send(cmd);
+    }
+
+    /// Gracefully stops the managed receiver daemon so closing AmpBear never leaves an orphan.
+    pub fn shutdown(&self) {
+        let _ = self.cmd_tx.send(PlayerCommand::StopReceiver);
+        for _ in 0..10 {
+            let alive = self
+                .receiver_pid
+                .lock()
+                .map(|g| g.is_some())
+                .unwrap_or(false);
+            if !alive {
+                return;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        #[cfg(unix)]
+        if let Ok(guard) = self.receiver_pid.lock()
+            && let Some(pid) = *guard
+        {
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status();
+        }
     }
 
     /// Drains all pending events emitted by the worker since the last frame.
@@ -167,6 +200,7 @@ async fn worker_loop(
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<PlayerCommand>,
     evt_tx: Sender<PlayerEvent>,
     egui_ctx: egui::Context,
+    shared_receiver_pid: Arc<Mutex<Option<u32>>>,
 ) {
     let mut spotify_client: Option<AuthCodePkceSpotify> = None;
     let mut user_name = String::new();
@@ -176,10 +210,13 @@ async fn worker_loop(
     let mut current_local_track: Option<TrackMetadata> = None;
     let local_engine = LocalAudioEngine::new();
     let mut receiver_mgr = ReceiverManager::new();
+    let rx_pid_handle = receiver_mgr.pid_handle();
     let http = reqwest::Client::new();
 
     let mut poll_interval = tokio::time::interval(POLL_INTERVAL);
     poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut receiver_tick = tokio::time::interval(RECEIVER_HEALTH_INTERVAL);
+    receiver_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut local_tick = tokio::time::interval(LOCAL_TICK_INTERVAL);
     local_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -332,20 +369,40 @@ async fn worker_loop(
                         let status = receiver_mgr.probe_initial_status();
                         emit(&evt_tx, &egui_ctx, PlayerEvent::ReceiverStatusChanged(status));
                     }
-                    PlayerCommand::StartReceiver { bitrate_kbps } => {
+                    PlayerCommand::StartReceiver {
+                        bitrate_kbps,
+                        backend,
+                        initial_volume_pct,
+                    } => {
                         let evt_tx_rx = evt_tx.clone();
                         let ctx_rx = egui_ctx.clone();
-                        let status = receiver_mgr.start(bitrate_kbps, move |next| {
-                            emit(
-                                &evt_tx_rx,
-                                &ctx_rx,
-                                PlayerEvent::ReceiverStatusChanged(next),
-                            );
-                        });
+                        let status = receiver_mgr.start(
+                            bitrate_kbps,
+                            backend.as_deref(),
+                            initial_volume_pct,
+                            move |update| match update {
+                                ReceiverUpdate::Status(next) => emit(
+                                    &evt_tx_rx,
+                                    &ctx_rx,
+                                    PlayerEvent::ReceiverStatusChanged(next),
+                                ),
+                                ReceiverUpdate::LogError(msg) => {
+                                    emit(&evt_tx_rx, &ctx_rx, PlayerEvent::Error(msg));
+                                }
+                            },
+                        );
+                        if let (Ok(mut shared), Ok(local)) =
+                            (shared_receiver_pid.lock(), rx_pid_handle.lock())
+                        {
+                            *shared = *local;
+                        }
                         emit(&evt_tx, &egui_ctx, PlayerEvent::ReceiverStatusChanged(status));
                     }
                     PlayerCommand::StopReceiver => {
                         receiver_mgr.stop();
+                        if let Ok(mut shared) = shared_receiver_pid.lock() {
+                            *shared = None;
+                        }
                         let status = receiver_mgr.probe_initial_status();
                         emit(&evt_tx, &egui_ctx, PlayerEvent::ReceiverStatusChanged(status));
                     }
@@ -637,6 +694,19 @@ async fn worker_loop(
                             Err(err) => emit(&evt_tx, &egui_ctx, PlayerEvent::Error(err)),
                         }
                     }
+                }
+            }
+            _ = receiver_tick.tick() => {
+                if let Some(err) = receiver_mgr.check_unexpected_exit() {
+                    if let Ok(mut shared) = shared_receiver_pid.lock() {
+                        *shared = None;
+                    }
+                    emit(
+                        &evt_tx,
+                        &egui_ctx,
+                        PlayerEvent::ReceiverStatusChanged(ReceiverStatus::Error(err.clone())),
+                    );
+                    emit(&evt_tx, &egui_ctx, PlayerEvent::Error(err));
                 }
             }
             _ = poll_interval.tick(), if spotify_client.is_some() && active_backend == ActiveBackend::Spotify => {

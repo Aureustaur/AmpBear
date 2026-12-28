@@ -41,7 +41,7 @@ pub fn desired_docked_height(layout: &LayoutState, has_notice: bool) -> f32 {
 
     if layout.docked_mode {
         if layout.show_settings {
-            height += 295.0;
+            height += 320.0;
         }
         if layout.show_visualizer {
             height += 120.0;
@@ -136,6 +136,8 @@ impl AmpBearApp {
         {
             worker.send(PlayerCommand::StartReceiver {
                 bitrate_kbps: settings.bitrate_kbps,
+                backend: settings.receiver_backend.clone(),
+                initial_volume_pct: (settings.volume * 100.0).round().clamp(10.0, 100.0) as u8,
             });
         }
 
@@ -282,11 +284,16 @@ impl AmpBearApp {
                 PlayerEvent::ReceiverStatusChanged(status) => {
                     let became_running = matches!(status, ReceiverStatus::Running { .. })
                         && !matches!(self.receiver_status, ReceiverStatus::Running { .. });
+                    let running_label = match &status {
+                        ReceiverStatus::Running { binary } => Some(binary.clone()),
+                        _ => None,
+                    };
                     self.receiver_status = status;
                     if became_running {
                         self.worker.send(PlayerCommand::RefreshSpotifyDevices);
+                        let label = running_label.as_deref().unwrap_or("librespot");
                         self.status_notice =
-                            Some("AmpBear local Spotify receiver is online".to_string());
+                            Some(format!("AmpBear local Spotify receiver online ({label})"));
                     }
                 }
                 PlayerEvent::PlaybackSynced {
@@ -791,9 +798,19 @@ impl AmpBearApp {
                 self.selected_spotify_device.clone(),
             ));
         }
-        if sa.start_receiver {
+        if sa.start_receiver
+            || (sa.receiver_backend_changed
+                && matches!(
+                    self.receiver_status,
+                    ReceiverStatus::Starting
+                        | ReceiverStatus::Running { .. }
+                        | ReceiverStatus::NeedsAuth { .. }
+                ))
+        {
             self.worker.send(PlayerCommand::StartReceiver {
                 bitrate_kbps: self.settings.bitrate_kbps,
+                backend: self.settings.receiver_backend.clone(),
+                initial_volume_pct: (self.playback.volume * 100.0).round().clamp(10.0, 100.0) as u8,
             });
         }
         if sa.stop_receiver {
@@ -1126,6 +1143,7 @@ impl eframe::App for AmpBearApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.persist_settings_if_dirty();
+        self.worker.shutdown();
     }
 }
 

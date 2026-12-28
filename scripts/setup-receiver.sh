@@ -22,7 +22,8 @@ After=network-online.target sound.target
 Wants=network-online.target
 
 [Service]
-ExecStart=$LIBRESPOT_BIN --name AmpBear --device-type computer --bitrate 320 --cache $CACHE_DIR --disable-audio-cache --enable-oauth --oauth-port 5588
+Environment=XDG_RUNTIME_DIR=/run/user/%U
+ExecStart=$LIBRESPOT_BIN --name AmpBear --device-type computer --bitrate 320 --backend pulseaudio --initial-volume 85 --volume-ctrl cubic --cache $CACHE_DIR --disable-audio-cache --enable-oauth --oauth-port 5588
 Restart=on-failure
 RestartSec=3
 
@@ -32,6 +33,6 @@ EOF
 
 echo "Installed systemd user unit: $UNIT_PATH"
 echo "Run once in a terminal to complete initial OAuth login:"
-echo "  $LIBRESPOT_BIN --name AmpBear --device-type computer --bitrate 320 --cache $CACHE_DIR --disable-audio-cache --enable-oauth --oauth-port 5588"
+echo "  $LIBRESPOT_BIN --name AmpBear --device-type computer --bitrate 320 --backend pulseaudio --initial-volume 85 --volume-ctrl cubic --cache $CACHE_DIR --disable-audio-cache --enable-oauth --oauth-port 5588"
 echo "Then enable & start as a background user service:"
 echo "  systemctl --user daemon-reload && systemctl --user enable --now ampbear-receiver.service"

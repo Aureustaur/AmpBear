@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use egui::{CornerRadius, RichText, Stroke, Ui, Vec2};
 
 use crate::config::{self, AppSettings, MAX_CROSSFADE_MS};
+use crate::receiver;
 use crate::spotify::REDIRECT_URI;
 use crate::state::{
     ConfigTab, EqState, LayoutState, ReceiverStatus, SpotifyConnectionState, SpotifyDevice,
@@ -27,6 +28,7 @@ pub struct SettingsActions {
     pub start_receiver: bool,
     pub stop_receiver: bool,
     pub recheck_receiver: bool,
+    pub receiver_backend_changed: bool,
     pub refresh_devices: bool,
     pub audio_device_changed: bool,
     pub browse_local_folder: bool,
@@ -461,12 +463,57 @@ fn render_spotify_tab(
                                     .size(8.5)
                                     .color(ACCENT_AMBER),
                             )
-                            .truncate(),
-                        );
+                            .wrap(),
+                        )
+                        .on_hover_text(err.as_str());
                         if theme::draw_primary_pill(ui, "RETRY").clicked() {
                             actions.start_receiver = true;
                         }
                     }
+                }
+            });
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.label(
+                    RichText::new("BACKEND")
+                        .monospace()
+                        .size(8.0)
+                        .color(CHROME_TOP),
+                );
+                let backend_label = settings
+                    .receiver_backend
+                    .as_deref()
+                    .unwrap_or("Auto (PulseAudio)");
+                egui::ComboBox::from_id_salt("ampbear_receiver_backend")
+                    .selected_text(RichText::new(backend_label).monospace().size(8.0))
+                    .width(140.0)
+                    .show_ui(ui, |ui| {
+                        for (val, label) in [
+                            (None, "Auto (PulseAudio)"),
+                            (Some("pulseaudio"), "pulseaudio"),
+                            (Some("rodio"), "rodio"),
+                            (Some("alsa"), "alsa"),
+                        ] {
+                            let selected = settings.receiver_backend.as_deref() == val;
+                            if ui.selectable_label(selected, label).clicked() && !selected {
+                                settings.receiver_backend = val.map(ToOwned::to_owned);
+                                actions.settings_changed = true;
+                                actions.settings_committed = true;
+                                actions.receiver_backend_changed = true;
+                            }
+                        }
+                    });
+                if theme::draw_chrome_capsule(
+                    ui,
+                    "COPY LOG PATH",
+                    false,
+                    "Copy librespot.log path to clipboard",
+                )
+                .clicked()
+                    && let Ok(log_path) = receiver::receiver_log_path()
+                {
+                    ui.ctx().copy_text(log_path.display().to_string());
                 }
             });
             if ui

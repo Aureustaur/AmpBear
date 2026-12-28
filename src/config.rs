@@ -26,6 +26,7 @@ pub struct AppSettings {
     pub docked_fallback: bool,
     pub spotify_client_id: Option<String>,
     pub auto_start_receiver: bool,
+    pub receiver_backend: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -42,6 +43,7 @@ impl Default for AppSettings {
             docked_fallback: true,
             spotify_client_id: None,
             auto_start_receiver: true,
+            receiver_backend: None,
         }
     }
 }
@@ -66,6 +68,11 @@ impl AppSettings {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
+        self.receiver_backend = self
+            .receiver_backend
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && s != "auto");
     }
 
     /// Resolves the Spotify PKCE public Client ID from config or environment variables.
@@ -279,6 +286,7 @@ mod tests {
             docked_fallback: true,
             spotify_client_id: Some("client-id-123".to_string()),
             auto_start_receiver: false,
+            receiver_backend: Some("pulseaudio".to_string()),
         };
 
         save_to_path(&expected, &path).expect("save settings");
