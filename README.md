@@ -227,9 +227,9 @@ Copyright (c) 2026 **Aureus K'Tharr**. Licensed under the [MIT License](LICENSE)
 <div align="center">
   <br />
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/bear-built-logo-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/bear-built-logo-light.svg" />
-    <img src="assets/bear-built-logo-dark.svg" alt="Bear Built" width="180" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/bear-built-logo-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/bear-built-logo-light.png" />
+    <img src="assets/bear-built-logo-dark.png" alt="Bear Built" width="180" />
   </picture>
   <p><strong>Created and Engineered by Aureus K'Tharr</strong></p>
   <p><a href="#readme-top">↑ Back to top</a></p>
