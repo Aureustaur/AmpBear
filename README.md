@@ -131,6 +131,14 @@ cargo test --locked
 
 To connect Spotify, create an app in the Spotify Developer Dashboard with redirect URI `http://127.0.0.1:8888/callback`, paste its public Client ID into `CFG` (Settings) or export `SPOTIFY_CLIENT_ID`, and click **CONNECT**.
 
+To play Spotify directly on this PC without opening the official Spotify app, install the tiny headless companion receiver (`librespot` or `spotifyd`):
+
+```bash
+sudo pacman -S librespot   # Arch / CachyOS
+```
+
+AmpBear detects it automatically under **CONFIG → SPOTIFY**, disables audio caching (`--disable-audio-cache`), and auto-targets the **`AmpBear`** Connect device. For an always-on user daemon, run `bash scripts/setup-receiver.sh`.
+
 <div align="right"><a href="#readme-top">↑ Back to top</a></div>
 
 ## Command Line

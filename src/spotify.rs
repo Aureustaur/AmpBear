@@ -474,12 +474,12 @@ pub async fn fetch_devices(
         .collect())
 }
 
-async fn resolve_device_id(
-    http: &reqwest::Client,
-    spotify: &AuthCodePkceSpotify,
+/// Selects the best Spotify Connect device, prioritizing explicit choice, then `"AmpBear"` /
+/// `"spotifyd"`, then active device, then `Computer`, then the first available device.
+pub fn select_preferred_device(
+    devices: &[SpotifyDevice],
     preferred: Option<&str>,
 ) -> Option<String> {
-    let devices = fetch_devices(http, spotify).await.ok()?;
     if let Some(pref) = preferred
         && devices.iter().any(|d| d.id == pref)
     {
@@ -487,10 +487,25 @@ async fn resolve_device_id(
     }
     devices
         .iter()
-        .find(|d| d.is_active)
+        .find(|d| d.name.eq_ignore_ascii_case("AmpBear"))
+        .or_else(|| {
+            devices
+                .iter()
+                .find(|d| d.name.eq_ignore_ascii_case("spotifyd"))
+        })
+        .or_else(|| devices.iter().find(|d| d.is_active))
         .or_else(|| devices.iter().find(|d| d.device_type == "Computer"))
         .or_else(|| devices.first())
         .map(|d| d.id.clone())
+}
+
+async fn resolve_device_id(
+    http: &reqwest::Client,
+    spotify: &AuthCodePkceSpotify,
+    preferred: Option<&str>,
+) -> Option<String> {
+    let devices = fetch_devices(http, spotify).await.ok()?;
+    select_preferred_device(&devices, preferred)
 }
 
 /// Attempts to restore a previously cached PKCE token and refresh it silently if expired.
@@ -828,7 +843,12 @@ pub async fn play_track(
         json!({ "uris": [format!("spotify:track:{track_id}")] })
     };
 
-    let url = if let Some(dev) = preferred_device_id {
+    let effective_device = if let Some(dev) = preferred_device_id {
+        Some(dev.to_string())
+    } else {
+        resolve_device_id(http, spotify, None).await
+    };
+    let url = if let Some(ref dev) = effective_device {
         format!("https://api.spotify.com/v1/me/player/play?device_id={dev}")
     } else {
         "https://api.spotify.com/v1/me/player/play".to_string()
@@ -839,13 +859,15 @@ pub async fn play_track(
         Err(err)
             if is_no_active_device_error(&err) || err.contains("No Spotify Connect device") =>
         {
-            if let Some(dev_id) = resolve_device_id(http, spotify, preferred_device_id).await {
+            if let Some(dev_id) =
+                resolve_device_id(http, spotify, effective_device.as_deref()).await
+            {
                 let retry_url =
                     format!("https://api.spotify.com/v1/me/player/play?device_id={dev_id}");
                 spotify_put_json(http, spotify, &retry_url, &body).await
             } else {
                 Err(
-                    "No Spotify Connect device active — open Spotify on your PC, phone, or web player and try again"
+                    "No Spotify Connect device active — install/start the AmpBear receiver in CONFIG → SPOTIFY or open Spotify"
                         .to_string(),
                 )
             }
@@ -861,7 +883,12 @@ pub async fn play_playlist(
     preferred_device_id: Option<&str>,
 ) -> Result<(), String> {
     let body = json!({ "context_uri": format!("spotify:playlist:{playlist_id}") });
-    let url = if let Some(dev) = preferred_device_id {
+    let effective_device = if let Some(dev) = preferred_device_id {
+        Some(dev.to_string())
+    } else {
+        resolve_device_id(http, spotify, None).await
+    };
+    let url = if let Some(ref dev) = effective_device {
         format!("https://api.spotify.com/v1/me/player/play?device_id={dev}")
     } else {
         "https://api.spotify.com/v1/me/player/play".to_string()
@@ -872,13 +899,15 @@ pub async fn play_playlist(
         Err(err)
             if is_no_active_device_error(&err) || err.contains("No Spotify Connect device") =>
         {
-            if let Some(dev_id) = resolve_device_id(http, spotify, preferred_device_id).await {
+            if let Some(dev_id) =
+                resolve_device_id(http, spotify, effective_device.as_deref()).await
+            {
                 let retry_url =
                     format!("https://api.spotify.com/v1/me/player/play?device_id={dev_id}");
                 spotify_put_json(http, spotify, &retry_url, &body).await
             } else {
                 Err(
-                    "No Spotify Connect device active — open Spotify on your PC, phone, or web player and try again"
+                    "No Spotify Connect device active — install/start the AmpBear receiver in CONFIG → SPOTIFY or open Spotify"
                         .to_string(),
                 )
             }
@@ -1142,5 +1171,36 @@ mod tests {
         assert_eq!(tracks[0].artist, "Bear");
         assert_eq!(tracks[1].title, "Legacy Track");
         assert_eq!(tracks[1].art_key.as_deref(), Some("https://img/2"));
+    }
+
+    #[test]
+    fn prefers_ampbear_receiver_then_spotifyd_then_active() {
+        let mk = |id: &str, name: &str, dtype: &str, active: bool| SpotifyDevice {
+            id: id.to_string(),
+            name: name.to_string(),
+            device_type: dtype.to_string(),
+            is_active: active,
+        };
+
+        let list = vec![
+            mk("phone", "Phone", "Smartphone", true),
+            mk("sp", "spotifyd", "Computer", false),
+            mk("ab", "AmpBear", "Computer", false),
+        ];
+
+        assert_eq!(
+            select_preferred_device(&list, Some("phone")).as_deref(),
+            Some("phone")
+        );
+        assert_eq!(select_preferred_device(&list, None).as_deref(), Some("ab"));
+
+        let no_ampbear = vec![
+            mk("phone", "Phone", "Smartphone", true),
+            mk("sp", "spotifyd", "Computer", false),
+        ];
+        assert_eq!(
+            select_preferred_device(&no_ampbear, None).as_deref(),
+            Some("sp")
+        );
     }
 }

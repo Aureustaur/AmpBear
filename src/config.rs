@@ -25,6 +25,7 @@ pub struct AppSettings {
     pub balance: f32,
     pub docked_fallback: bool,
     pub spotify_client_id: Option<String>,
+    pub auto_start_receiver: bool,
 }
 
 impl Default for AppSettings {
@@ -40,6 +41,7 @@ impl Default for AppSettings {
             balance: 0.0,
             docked_fallback: true,
             spotify_client_id: None,
+            auto_start_receiver: true,
         }
     }
 }
@@ -276,6 +278,7 @@ mod tests {
             balance: -0.25,
             docked_fallback: true,
             spotify_client_id: Some("client-id-123".to_string()),
+            auto_start_receiver: false,
         };
 
         save_to_path(&expected, &path).expect("save settings");

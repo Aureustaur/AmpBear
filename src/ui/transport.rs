@@ -6,7 +6,7 @@ use egui::{
 use crate::artwork::ArtCache;
 use crate::config::AppSettings;
 use crate::state::{
-    ConfigTab, EqState, LayoutState, LibraryState, PlaybackState, PlaybackStatus,
+    ConfigTab, EqState, LayoutState, LibraryState, PlaybackState, PlaybackStatus, ReceiverStatus,
     SpotifyConnectionState, SpotifyDevice,
 };
 use crate::theme::{
@@ -967,6 +967,7 @@ pub fn render_docked_modules(
     library: &mut LibraryState,
     art_cache: &mut ArtCache,
     spotify_state: &SpotifyConnectionState,
+    receiver_status: &ReceiverStatus,
     spotify_devices: &[SpotifyDevice],
     selected_spotify_device: &mut Option<String>,
     client_id_input: &mut String,
@@ -1007,6 +1008,7 @@ pub fn render_docked_modules(
                             settings,
                             layout,
                             spotify_state,
+                            receiver_status,
                             spotify_devices,
                             selected_spotify_device,
                             client_id_input,

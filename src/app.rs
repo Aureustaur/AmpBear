@@ -5,10 +5,11 @@ use egui::{Vec2, ViewportBuilder, ViewportCommand, ViewportId};
 use crate::artwork::{self, ArtCache};
 use crate::config::{self, AppSettings};
 use crate::local_audio;
+use crate::receiver;
 use crate::state::{
     ActiveBackend, ConfigTab, EqState, LayoutState, LibraryState, LibraryTab, PlaybackState,
-    PlaybackStatus, PlayerCommand, PlayerEvent, RepeatMode, SpotifyConnectionState, SpotifyDevice,
-    TrackMetadata, TrackSource,
+    PlaybackStatus, PlayerCommand, PlayerEvent, ReceiverStatus, RepeatMode, SpotifyConnectionState,
+    SpotifyDevice, TrackMetadata, TrackSource,
 };
 use crate::theme;
 use crate::ui::art;
@@ -40,7 +41,7 @@ pub fn desired_docked_height(layout: &LayoutState, has_notice: bool) -> f32 {
 
     if layout.docked_mode {
         if layout.show_settings {
-            height += 250.0;
+            height += 295.0;
         }
         if layout.show_visualizer {
             height += 120.0;
@@ -72,6 +73,7 @@ pub struct AmpBearApp {
     worker: WorkerBridge,
     brand_icon: Option<egui::TextureHandle>,
     spotify_state: SpotifyConnectionState,
+    receiver_status: ReceiverStatus,
     spotify_devices: Vec<SpotifyDevice>,
     selected_spotify_device: Option<String>,
     spotify_client_id_input: String,
@@ -127,6 +129,15 @@ impl AmpBearApp {
         if let Some(client_id) = settings.resolve_spotify_client_id() {
             worker.send(PlayerCommand::RestoreSpotifySession { client_id });
         }
+        worker.send(PlayerCommand::CheckReceiverStatus);
+        if settings.auto_start_receiver
+            && receiver::detect_binary().is_some()
+            && receiver::has_cached_credentials()
+        {
+            worker.send(PlayerCommand::StartReceiver {
+                bitrate_kbps: settings.bitrate_kbps,
+            });
+        }
 
         let mut library = LibraryState::default();
         if !settings.local_folders.is_empty() {
@@ -149,6 +160,7 @@ impl AmpBearApp {
             worker,
             brand_icon,
             spotify_state: SpotifyConnectionState::Disconnected,
+            receiver_status: ReceiverStatus::NotInstalled,
             spotify_devices: Vec::new(),
             selected_spotify_device: None,
             spotify_client_id_input,
@@ -266,6 +278,16 @@ impl AmpBearApp {
                 }
                 PlayerEvent::SpotifyDevicesLoaded(devices) => {
                     self.spotify_devices = devices;
+                }
+                PlayerEvent::ReceiverStatusChanged(status) => {
+                    let became_running = matches!(status, ReceiverStatus::Running { .. })
+                        && !matches!(self.receiver_status, ReceiverStatus::Running { .. });
+                    self.receiver_status = status;
+                    if became_running {
+                        self.worker.send(PlayerCommand::RefreshSpotifyDevices);
+                        self.status_notice =
+                            Some("AmpBear local Spotify receiver is online".to_string());
+                    }
                 }
                 PlayerEvent::PlaybackSynced {
                     track,
@@ -769,6 +791,17 @@ impl AmpBearApp {
                 self.selected_spotify_device.clone(),
             ));
         }
+        if sa.start_receiver {
+            self.worker.send(PlayerCommand::StartReceiver {
+                bitrate_kbps: self.settings.bitrate_kbps,
+            });
+        }
+        if sa.stop_receiver {
+            self.worker.send(PlayerCommand::StopReceiver);
+        }
+        if sa.recheck_receiver {
+            self.worker.send(PlayerCommand::CheckReceiverStatus);
+        }
     }
 
     fn apply_library_actions(&mut self, ctx: &egui::Context, la: library::LibraryActions) {
@@ -881,6 +914,7 @@ impl AmpBearApp {
                         &mut self.settings,
                         &mut self.layout,
                         &self.spotify_state,
+                        &self.receiver_status,
                         &self.spotify_devices,
                         &mut self.selected_spotify_device,
                         &mut self.spotify_client_id_input,
@@ -1074,6 +1108,7 @@ impl eframe::App for AmpBearApp {
                     &mut self.library,
                     &mut self.art_cache,
                     &self.spotify_state,
+                    &self.receiver_status,
                     &self.spotify_devices,
                     &mut self.selected_spotify_device,
                     &mut self.spotify_client_id_input,

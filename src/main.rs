@@ -3,6 +3,7 @@ mod artwork;
 mod config;
 mod file_dialog;
 mod local_audio;
+mod receiver;
 mod spotify;
 mod state;
 mod theme;

@@ -89,6 +89,22 @@ impl SpotifyConnectionState {
     }
 }
 
+/// Status of the local companion Spotify Connect receiver daemon (`librespot` / `spotifyd`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ReceiverStatus {
+    #[default]
+    NotInstalled,
+    Stopped,
+    Starting,
+    NeedsAuth {
+        auth_url: Option<String>,
+    },
+    Running {
+        binary: String,
+    },
+    Error(String),
+}
+
 /// Display metadata for the active track or a library row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackMetadata {
@@ -452,6 +468,11 @@ pub enum PlayerCommand {
     PollSpotifyNow,
     RefreshSpotifyDevices,
     SelectSpotifyDevice(Option<String>),
+    CheckReceiverStatus,
+    StartReceiver {
+        bitrate_kbps: u32,
+    },
+    StopReceiver,
     RefreshSpotifyLibrary,
     LoadPlaylistTracks {
         playlist_id: String,
@@ -504,6 +525,7 @@ pub enum PlayerCommand {
 pub enum PlayerEvent {
     SpotifyStateChanged(SpotifyConnectionState),
     SpotifyDevicesLoaded(Vec<SpotifyDevice>),
+    ReceiverStatusChanged(ReceiverStatus),
     PlaybackSynced {
         track: TrackMetadata,
         status: PlaybackStatus,

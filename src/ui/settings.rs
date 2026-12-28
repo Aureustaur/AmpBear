@@ -4,7 +4,9 @@ use egui::{CornerRadius, RichText, Stroke, Ui, Vec2};
 
 use crate::config::{self, AppSettings, MAX_CROSSFADE_MS};
 use crate::spotify::REDIRECT_URI;
-use crate::state::{ConfigTab, EqState, LayoutState, SpotifyConnectionState, SpotifyDevice};
+use crate::state::{
+    ConfigTab, EqState, LayoutState, ReceiverStatus, SpotifyConnectionState, SpotifyDevice,
+};
 use crate::theme::{
     self, ACCENT_AMBER, CHROME_TOP, DARK_BEVEL, DRAWER_BG, GOLD_RAIL, LCD_GLASS, LCD_PRIMARY,
     STEEL_BOT, STEEL_MID, STEEL_TOP, TEXT_MUTED, TEXT_PRIMARY,
@@ -22,6 +24,9 @@ pub struct SettingsActions {
     pub sync_spotify: bool,
     pub refresh_spotify_devices: bool,
     pub spotify_device_changed: bool,
+    pub start_receiver: bool,
+    pub stop_receiver: bool,
+    pub recheck_receiver: bool,
     pub refresh_devices: bool,
     pub audio_device_changed: bool,
     pub browse_local_folder: bool,
@@ -43,6 +48,7 @@ pub fn render(
     settings: &mut AppSettings,
     layout: &mut LayoutState,
     spotify_state: &SpotifyConnectionState,
+    receiver_status: &ReceiverStatus,
     spotify_devices: &[SpotifyDevice],
     selected_spotify_device: &mut Option<String>,
     client_id_input: &mut String,
@@ -63,6 +69,7 @@ pub fn render(
                 ui,
                 settings,
                 spotify_state,
+                receiver_status,
                 spotify_devices,
                 selected_spotify_device,
                 client_id_input,
@@ -255,10 +262,12 @@ fn render_equalizer_tab(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_spotify_tab(
     ui: &mut Ui,
     settings: &mut AppSettings,
     spotify_state: &SpotifyConnectionState,
+    receiver_status: &ReceiverStatus,
     spotify_devices: &[SpotifyDevice],
     selected_spotify_device: &mut Option<String>,
     client_id_input: &mut String,
@@ -360,6 +369,120 @@ fn render_spotify_tab(
                 );
             });
         }
+
+        ui.add_space(6.0);
+        // Companion local headless receiver daemon (`librespot` / `spotifyd`).
+        let rx_frame = egui::Frame::new()
+            .fill(STEEL_BOT)
+            .stroke(Stroke::new(1.0_f32, DARK_BEVEL))
+            .corner_radius(CornerRadius::same(3))
+            .inner_margin(egui::Margin::same(6));
+        rx_frame.show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                match receiver_status {
+                    ReceiverStatus::NotInstalled => {
+                        ui.label(
+                            RichText::new("LOCAL RECEIVER: NOT INSTALLED")
+                                .monospace()
+                                .size(8.5)
+                                .color(ACCENT_AMBER),
+                        );
+                        if theme::draw_chrome_capsule(
+                            ui,
+                            "COPY INSTALL",
+                            false,
+                            "Copy CachyOS/Arch install command",
+                        )
+                        .clicked()
+                        {
+                            ui.ctx().copy_text("sudo pacman -S librespot".to_string());
+                        }
+                        if theme::draw_lcd_pill(ui, "RECHECK", false).clicked() {
+                            actions.recheck_receiver = true;
+                        }
+                    }
+                    ReceiverStatus::Stopped => {
+                        ui.label(
+                            RichText::new("LOCAL RECEIVER: STOPPED")
+                                .monospace()
+                                .size(8.5)
+                                .color(TEXT_MUTED),
+                        );
+                        if theme::draw_primary_pill(ui, "START RECEIVER").clicked() {
+                            actions.start_receiver = true;
+                        }
+                    }
+                    ReceiverStatus::Starting => {
+                        ui.label(
+                            RichText::new("LOCAL RECEIVER: STARTING...")
+                                .monospace()
+                                .size(8.5)
+                                .color(ACCENT_AMBER),
+                        );
+                        if theme::draw_chrome_capsule(ui, "STOP", false, "Stop receiver").clicked() {
+                            actions.stop_receiver = true;
+                        }
+                    }
+                    ReceiverStatus::NeedsAuth { auth_url } => {
+                        ui.label(
+                            RichText::new("RECEIVER: FINISH LOGIN IN BROWSER")
+                                .monospace()
+                                .size(8.5)
+                                .color(ACCENT_AMBER),
+                        );
+                        if let Some(url) = auth_url
+                            && theme::draw_primary_pill(ui, "COPY URL").clicked()
+                        {
+                            ui.ctx().copy_text(url.clone());
+                        }
+                        if theme::draw_chrome_capsule(ui, "STOP", false, "Stop receiver").clicked() {
+                            actions.stop_receiver = true;
+                        }
+                    }
+                    ReceiverStatus::Running { binary } => {
+                        ui.label(
+                            RichText::new(format!("● RECEIVER ONLINE ({binary} → AmpBear)"))
+                                .monospace()
+                                .size(8.5)
+                                .color(LCD_PRIMARY),
+                        );
+                        if theme::draw_chrome_capsule(ui, "STOP", false, "Stop local receiver")
+                            .clicked()
+                        {
+                            actions.stop_receiver = true;
+                        }
+                    }
+                    ReceiverStatus::Error(err) => {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(err)
+                                    .monospace()
+                                    .size(8.5)
+                                    .color(ACCENT_AMBER),
+                            )
+                            .truncate(),
+                        );
+                        if theme::draw_primary_pill(ui, "RETRY").clicked() {
+                            actions.start_receiver = true;
+                        }
+                    }
+                }
+            });
+            if ui
+                .checkbox(
+                    &mut settings.auto_start_receiver,
+                    RichText::new("Auto-start local receiver (plays Spotify directly on this PC)")
+                        .monospace()
+                        .size(8.0)
+                        .color(TEXT_MUTED),
+                )
+                .changed()
+            {
+                actions.settings_changed = true;
+                actions.settings_committed = true;
+            }
+        });
 
         ui.add_space(6.0);
         if spotify_state.is_connected() {

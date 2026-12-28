@@ -10,6 +10,7 @@ use crate::artwork;
 use crate::config;
 use crate::file_dialog;
 use crate::local_audio::{self, LocalAudioEngine};
+use crate::receiver::ReceiverManager;
 use crate::spotify;
 use crate::state::{
     ActiveBackend, PlaybackStatus, PlayerCommand, PlayerEvent, SpotifyConnectionState,
@@ -174,6 +175,7 @@ async fn worker_loop(
     let mut active_backend = ActiveBackend::Demo;
     let mut current_local_track: Option<TrackMetadata> = None;
     let local_engine = LocalAudioEngine::new();
+    let mut receiver_mgr = ReceiverManager::new();
     let http = reqwest::Client::new();
 
     let mut poll_interval = tokio::time::interval(POLL_INTERVAL);
@@ -325,6 +327,27 @@ async fn worker_loop(
                     }
                     PlayerCommand::SelectSpotifyDevice(dev_id) => {
                         selected_device_id = dev_id;
+                    }
+                    PlayerCommand::CheckReceiverStatus => {
+                        let status = receiver_mgr.probe_initial_status();
+                        emit(&evt_tx, &egui_ctx, PlayerEvent::ReceiverStatusChanged(status));
+                    }
+                    PlayerCommand::StartReceiver { bitrate_kbps } => {
+                        let evt_tx_rx = evt_tx.clone();
+                        let ctx_rx = egui_ctx.clone();
+                        let status = receiver_mgr.start(bitrate_kbps, move |next| {
+                            emit(
+                                &evt_tx_rx,
+                                &ctx_rx,
+                                PlayerEvent::ReceiverStatusChanged(next),
+                            );
+                        });
+                        emit(&evt_tx, &egui_ctx, PlayerEvent::ReceiverStatusChanged(status));
+                    }
+                    PlayerCommand::StopReceiver => {
+                        receiver_mgr.stop();
+                        let status = receiver_mgr.probe_initial_status();
+                        emit(&evt_tx, &egui_ctx, PlayerEvent::ReceiverStatusChanged(status));
                     }
                     PlayerCommand::RefreshSpotifyLibrary => {
                         if let Some(ref client) = spotify_client {
