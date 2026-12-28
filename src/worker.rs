@@ -8,6 +8,7 @@ use tokio::sync::mpsc as tokio_mpsc;
 
 use crate::artwork;
 use crate::config;
+use crate::file_dialog;
 use crate::local_audio::{self, LocalAudioEngine};
 use crate::spotify;
 use crate::state::{
@@ -418,6 +419,63 @@ async fn worker_loop(
                             );
                         });
                     }
+                    PlayerCommand::BrowseLocalFolder => {
+                        let evt_tx_dlg = evt_tx.clone();
+                        let ctx_dlg = egui_ctx.clone();
+                        tokio::spawn(async move {
+                            match tokio::task::spawn_blocking(file_dialog::pick_music_folder).await {
+                                Ok(Ok(Some(folder))) => emit(
+                                    &evt_tx_dlg,
+                                    &ctx_dlg,
+                                    PlayerEvent::FolderPicked(folder),
+                                ),
+                                Ok(Ok(None)) => {}
+                                Ok(Err(err)) => {
+                                    emit(&evt_tx_dlg, &ctx_dlg, PlayerEvent::Error(err))
+                                }
+                                Err(err) => emit(
+                                    &evt_tx_dlg,
+                                    &ctx_dlg,
+                                    PlayerEvent::Error(format!("Folder dialog failed: {err}")),
+                                ),
+                            }
+                        });
+                    }
+                    PlayerCommand::BrowseLocalAudioFile => {
+                        let evt_tx_dlg = evt_tx.clone();
+                        let ctx_dlg = egui_ctx.clone();
+                        tokio::spawn(async move {
+                            match tokio::task::spawn_blocking(file_dialog::pick_audio_file).await {
+                                Ok(Ok(Some(path))) => {
+                                    let track = tokio::task::spawn_blocking(move || {
+                                        local_audio::read_single_track(&path)
+                                    })
+                                    .await;
+                                    match track {
+                                        Ok(meta) => emit(
+                                            &evt_tx_dlg,
+                                            &ctx_dlg,
+                                            PlayerEvent::FilePicked(Box::new(meta)),
+                                        ),
+                                        Err(err) => emit(
+                                            &evt_tx_dlg,
+                                            &ctx_dlg,
+                                            PlayerEvent::Error(format!("Failed reading file: {err}")),
+                                        ),
+                                    }
+                                }
+                                Ok(Ok(None)) => {}
+                                Ok(Err(err)) => {
+                                    emit(&evt_tx_dlg, &ctx_dlg, PlayerEvent::Error(err))
+                                }
+                                Err(err) => emit(
+                                    &evt_tx_dlg,
+                                    &ctx_dlg,
+                                    PlayerEvent::Error(format!("File dialog failed: {err}")),
+                                ),
+                            }
+                        });
+                    }
                     PlayerCommand::PlayLocalTrack {
                         path,
                         track,
@@ -496,6 +554,9 @@ async fn worker_loop(
                 }
             }
             _ = local_tick.tick(), if active_backend == ActiveBackend::Local => {
+                if let Some(err) = local_engine.take_error() {
+                    emit(&evt_tx, &egui_ctx, PlayerEvent::Error(err));
+                }
                 let snap = local_engine.snapshot();
                 if let Some(ref track) = current_local_track {
                     let status = if snap.is_playing {

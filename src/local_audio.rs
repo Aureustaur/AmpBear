@@ -63,6 +63,11 @@ pub fn scan_folders(folders: &[PathBuf]) -> Vec<TrackMetadata> {
     tracks
 }
 
+/// Reads metadata tags and audio properties for a single local file.
+pub fn read_single_track(path: &Path) -> TrackMetadata {
+    read_track_metadata(path)
+}
+
 fn read_track_metadata(path: &Path) -> TrackMetadata {
     let fallback_title = path
         .file_stem()
@@ -141,6 +146,7 @@ pub struct LocalPlaybackSnapshot {
     pub is_paused: bool,
     pub finished: bool,
     pub spectrum: [f32; 20],
+    pub last_error: Option<String>,
 }
 
 enum AudioCmd {
@@ -231,6 +237,18 @@ impl LocalAudioEngine {
             false
         }
     }
+
+    pub fn take_error(&self) -> Option<String> {
+        self.snapshot.lock().ok()?.last_error.take()
+    }
+}
+
+fn set_snapshot_error(snapshot: &Arc<Mutex<LocalPlaybackSnapshot>>, msg: String) {
+    if let Ok(mut s) = snapshot.lock() {
+        s.is_playing = false;
+        s.is_paused = false;
+        s.last_error = Some(msg);
+    }
 }
 
 fn open_output_stream(
@@ -274,19 +292,41 @@ fn audio_thread_loop(
                     stream = open_output_stream(active_device.as_deref());
                 }
                 let Some((_, ref handle)) = stream else {
+                    set_snapshot_error(
+                        &snapshot,
+                        "No audio output device available — check CFG → Device".to_string(),
+                    );
                     continue;
                 };
                 if let Some(old) = sink.take() {
                     old.stop();
                 }
-                let Ok(file) = File::open(&path) else {
-                    continue;
+                let file = match File::open(&path) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        set_snapshot_error(
+                            &snapshot,
+                            format!("Cannot open {}: {e}", path.display()),
+                        );
+                        continue;
+                    }
                 };
-                let Ok(decoder) = Decoder::new(BufReader::new(file)) else {
-                    continue;
+                let decoder = match Decoder::new(BufReader::new(file)) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        set_snapshot_error(
+                            &snapshot,
+                            format!("Cannot decode {}: {e}", path.display()),
+                        );
+                        continue;
+                    }
                 };
-                let Ok(new_sink) = Sink::try_new(handle) else {
-                    continue;
+                let new_sink = match Sink::try_new(handle) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        set_snapshot_error(&snapshot, format!("Cannot open audio sink: {e}"));
+                        continue;
+                    }
                 };
                 let source = SpectrumTapSource::new(
                     decoder.convert_samples::<f32>(),
@@ -331,8 +371,13 @@ fn audio_thread_loop(
                 }
             }
             Ok(AudioCmd::Seek(pos)) => {
-                if let Some(ref s) = sink {
-                    let _ = s.try_seek(pos);
+                if let Some(ref s) = sink
+                    && let Err(e) = s.try_seek(pos)
+                {
+                    set_snapshot_error(
+                        &snapshot,
+                        format!("Seek not supported for this stream: {e}"),
+                    );
                 }
             }
             Ok(AudioCmd::SetVolume(vol)) => {

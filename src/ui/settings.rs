@@ -15,6 +15,7 @@ pub struct SettingsActions {
     pub sync_spotify: bool,
     pub refresh_devices: bool,
     pub audio_device_changed: bool,
+    pub browse_local_folder: bool,
     pub rescan_local: bool,
     pub settings_changed: bool,
     pub settings_committed: bool,
@@ -68,7 +69,16 @@ pub fn render(
                 .color(status_color),
         );
 
-        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
+                "Create a free app in the Spotify Developer Dashboard, add the Redirect URI below, and paste your Client ID.",
+            )
+            .monospace()
+            .size(8.5)
+            .color(TEXT_MUTED),
+        );
+        ui.add_space(3.0);
+
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("CLIENT ID")
@@ -79,7 +89,7 @@ pub fn render(
             let edit = ui.add(
                 egui::TextEdit::singleline(client_id_input)
                     .hint_text("Spotify app Client ID")
-                    .desired_width(180.0)
+                    .desired_width((ui.available_width() - 8.0).clamp(140.0, 260.0))
                     .font(egui::FontId::monospace(10.0)),
             );
             if edit.changed() {
@@ -91,12 +101,23 @@ pub fn render(
             }
         });
 
-        ui.label(
-            RichText::new(format!("Redirect URI: {REDIRECT_URI}"))
-                .monospace()
-                .size(8.5)
-                .color(TEXT_MUTED),
-        );
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(
+                RichText::new(format!("Redirect URI: {REDIRECT_URI}"))
+                    .monospace()
+                    .size(8.5)
+                    .color(TEXT_MUTED),
+            );
+            if theme::draw_lcd_pill(ui, "COPY URI", false).clicked() {
+                ui.ctx().copy_text(REDIRECT_URI.to_string());
+            }
+            if theme::draw_lcd_pill(ui, "DASHBOARD ↗", false).clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(
+                    "https://developer.spotify.com/dashboard",
+                ));
+            }
+        });
 
         if let SpotifyConnectionState::Authorizing { auth_url } = spotify_state {
             ui.add_space(3.0);
@@ -200,10 +221,23 @@ pub fn render(
 
         ui.add_space(4.0);
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if theme::draw_primary_pill(ui, "BROWSE FOLDER...")
+                .on_hover_text("Open native folder chooser to add a music directory")
+                .clicked()
+            {
+                actions.browse_local_folder = true;
+            }
+            if theme::draw_lcd_pill(ui, "RESCAN", false).clicked() {
+                actions.rescan_local = true;
+            }
+        });
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(new_folder_input)
-                    .hint_text("/path/to/music")
-                    .desired_width(185.0)
+                    .hint_text("Or paste /path/to/music")
+                    .desired_width((ui.available_width() - 56.0).clamp(120.0, 260.0))
                     .font(egui::FontId::monospace(9.5)),
             );
             if theme::draw_lcd_pill(ui, "ADD", true).clicked() {
@@ -218,9 +252,6 @@ pub fn render(
                     }
                     new_folder_input.clear();
                 }
-            }
-            if theme::draw_lcd_pill(ui, "RESCAN", false).clicked() {
-                actions.rescan_local = true;
             }
         });
 

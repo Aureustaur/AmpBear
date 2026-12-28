@@ -14,7 +14,7 @@ impl TrackSource {
         match self {
             Self::Spotify(_) => "SPOTIFY",
             Self::Local(_) => "LOCAL",
-            Self::Demo => "DEMO",
+            Self::Demo => "READY",
         }
     }
 }
@@ -270,6 +270,7 @@ impl LayoutState {
 }
 
 /// Result of advancing playback time.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdvanceOutcome {
     Continue,
@@ -334,6 +335,7 @@ impl PlaybackState {
     }
 
     /// Advances playback position while playing, respecting `RepeatMode`.
+    #[cfg(test)]
     pub fn advance_ms(&mut self, delta_ms: u64) -> AdvanceOutcome {
         if self.status != PlaybackStatus::Playing {
             return AdvanceOutcome::Continue;
@@ -427,6 +429,8 @@ pub enum PlayerCommand {
     SetShuffle(bool),
     SetRepeat(RepeatMode),
     ScanLocalFolders(Vec<PathBuf>),
+    BrowseLocalFolder,
+    BrowseLocalAudioFile,
     PlayLocalTrack {
         path: PathBuf,
         track: Box<TrackMetadata>,
@@ -469,6 +473,8 @@ pub enum PlayerEvent {
     LocalLibraryScanned {
         tracks: Vec<TrackMetadata>,
     },
+    FolderPicked(PathBuf),
+    FilePicked(Box<TrackMetadata>),
     LocalPlaybackUpdated {
         track: TrackMetadata,
         status: PlaybackStatus,

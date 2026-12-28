@@ -1,6 +1,7 @@
 mod app;
 mod artwork;
 mod config;
+mod file_dialog;
 mod local_audio;
 mod spotify;
 mod state;
@@ -47,8 +48,9 @@ fn main() -> eframe::Result<()> {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("AmpBear")
-        .with_inner_size([460.0, 210.0])
-        .with_min_inner_size([420.0, 170.0]);
+        .with_app_id("ampbear")
+        .with_inner_size([540.0, 520.0])
+        .with_min_inner_size([440.0, 48.0]);
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(icon);
     }

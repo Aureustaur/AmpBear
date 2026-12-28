@@ -1,5 +1,8 @@
+use std::ops::RangeInclusive;
+
 use egui::{
-    Color32, CornerRadius, Painter, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2,
+    Align2, Color32, CornerRadius, FontId, Id, Painter, Pos2, Rect, Response, Sense, Shape, Stroke,
+    StrokeKind, Ui, Vec2,
 };
 
 /// Dark brushed-metal chassis background (`#2A2D34`).
@@ -24,6 +27,17 @@ pub const LCD_PILL_BG: Color32 = Color32::from_rgb(0x07, 0x1E, 0x0C);
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x9B, 0xA1, 0xAE);
 /// Crisp light foreground text (`#E2E6EE`).
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xE2, 0xE6, 0xEE);
+
+/// Vector-drawn classic Winamp transport glyphs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportIcon {
+    Prev,
+    Play,
+    Pause,
+    Stop,
+    Next,
+    Eject,
+}
 
 /// Applies the Winamp 5.6 "Modern Classic" visual theme to the `egui` context.
 pub fn apply_winamp_theme(ctx: &egui::Context) {
@@ -110,9 +124,62 @@ pub fn paint_beveled_rect(painter: &Painter, rect: Rect, fill: Color32, recessed
     );
 }
 
+/// Draws a dark-metal Winamp docked module title bar with a right-aligned close button.
+pub fn draw_module_header(ui: &mut Ui, title: &str) -> bool {
+    let mut closed = false;
+    let width = ui.available_width();
+    let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(width, 18.0), Sense::hover());
+    if ui.is_rect_visible(bar_rect) {
+        let painter = ui.painter();
+        paint_beveled_rect(painter, bar_rect, DARK_BEVEL, true);
+        painter.text(
+            Pos2::new(bar_rect.left() + 8.0, bar_rect.center().y),
+            Align2::LEFT_CENTER,
+            title,
+            FontId::monospace(9.0),
+            ACCENT_AMBER,
+        );
+    }
+
+    let close_rect = Rect::from_min_max(
+        Pos2::new(bar_rect.right() - 22.0, bar_rect.top() + 2.0),
+        Pos2::new(bar_rect.right() - 2.0, bar_rect.bottom() - 2.0),
+    );
+    let close_resp = ui.interact(
+        close_rect,
+        ui.id().with(("mod_close", title)),
+        Sense::click(),
+    );
+    if close_resp.clicked() {
+        closed = true;
+    }
+    if ui.is_rect_visible(close_rect) {
+        let fg = if close_resp.hovered() {
+            ACCENT_AMBER
+        } else {
+            TEXT_MUTED
+        };
+        let fill = if close_resp.hovered() {
+            CHASSIS_RAISED
+        } else {
+            CHASSIS_BG
+        };
+        ui.painter()
+            .rect_filled(close_rect, CornerRadius::same(1), fill);
+        ui.painter().text(
+            close_rect.center(),
+            Align2::CENTER_CENTER,
+            "×",
+            FontId::monospace(10.5),
+            fg,
+        );
+    }
+    closed
+}
+
 /// Draws a compact retro status or toggle pill (amber when active, dim metal when inactive).
 pub fn draw_lcd_pill(ui: &mut Ui, label: &str, active: bool) -> Response {
-    let desired = Vec2::new((label.len() as f32 * 6.8 + 12.0).max(32.0), 16.0);
+    let desired = Vec2::new((label.len() as f32 * 6.4 + 12.0).max(28.0), 16.0);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
 
     if ui.is_rect_visible(rect) {
@@ -134,10 +201,45 @@ pub fn draw_lcd_pill(ui: &mut Ui, label: &str, active: bool) -> Response {
         );
         painter.text(
             rect.center(),
-            egui::Align2::CENTER_CENTER,
+            Align2::CENTER_CENTER,
             label,
-            egui::FontId::monospace(9.5),
+            FontId::monospace(9.0),
             text_color,
+        );
+    }
+
+    response
+}
+
+/// Draws a prominent lime-accented primary action pill.
+pub fn draw_primary_pill(ui: &mut Ui, label: &str) -> Response {
+    let desired = Vec2::new((label.len() as f32 * 6.6 + 14.0).max(40.0), 17.0);
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let (fill, border, fg) = if response.hovered() {
+            (
+                Color32::from_rgb(0x0E, 0x35, 0x16),
+                LCD_PRIMARY,
+                LCD_PRIMARY,
+            )
+        } else {
+            (LCD_PILL_BG, LCD_PRIMARY.linear_multiply(0.85), LCD_PRIMARY)
+        };
+        painter.rect_filled(rect, CornerRadius::same(2), fill);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(2),
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::monospace(9.0),
+            fg,
         );
     }
 
@@ -160,16 +262,21 @@ pub fn draw_spec_badge(ui: &mut Ui, text: &str, color: Color32, bg: Color32) {
         );
         painter.text(
             rect.center(),
-            egui::Align2::CENTER_CENTER,
+            Align2::CENTER_CENTER,
             text,
-            egui::FontId::monospace(9.0),
+            FontId::monospace(9.0),
             color,
         );
     }
 }
 
-/// Draws a tactile raised/sunken Winamp transport key.
-pub fn draw_transport_button(ui: &mut Ui, symbol: &str, tooltip: &str, active: bool) -> Response {
+/// Draws a tactile raised/sunken Winamp transport key with custom vector glyphs.
+pub fn draw_transport_icon_button(
+    ui: &mut Ui,
+    icon: TransportIcon,
+    tooltip: &str,
+    active: bool,
+) -> Response {
     let desired = Vec2::new(34.0, 22.0);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
     let recessed = active || response.is_pointer_button_down_on();
@@ -198,14 +305,88 @@ pub fn draw_transport_button(ui: &mut Ui, symbol: &str, tooltip: &str, active: b
         } else {
             Vec2::ZERO
         };
+        let c = rect.center() + offset;
 
-        painter.text(
-            rect.center() + offset,
-            egui::Align2::CENTER_CENTER,
-            symbol,
-            egui::FontId::monospace(11.0),
-            fg,
-        );
+        match icon {
+            TransportIcon::Prev => {
+                painter.rect_filled(
+                    Rect::from_center_size(c + Vec2::new(-5.0, 0.0), Vec2::new(2.0, 9.0)),
+                    CornerRadius::ZERO,
+                    fg,
+                );
+                painter.add(Shape::convex_polygon(
+                    vec![
+                        c + Vec2::new(-3.0, 0.0),
+                        c + Vec2::new(5.0, -4.5),
+                        c + Vec2::new(5.0, 4.5),
+                    ],
+                    fg,
+                    Stroke::NONE,
+                ));
+            }
+            TransportIcon::Play => {
+                painter.add(Shape::convex_polygon(
+                    vec![
+                        c + Vec2::new(-4.0, -5.0),
+                        c + Vec2::new(5.5, 0.0),
+                        c + Vec2::new(-4.0, 5.0),
+                    ],
+                    fg,
+                    Stroke::NONE,
+                ));
+            }
+            TransportIcon::Pause => {
+                painter.rect_filled(
+                    Rect::from_center_size(c + Vec2::new(-3.0, 0.0), Vec2::new(3.0, 9.5)),
+                    CornerRadius::ZERO,
+                    fg,
+                );
+                painter.rect_filled(
+                    Rect::from_center_size(c + Vec2::new(3.0, 0.0), Vec2::new(3.0, 9.5)),
+                    CornerRadius::ZERO,
+                    fg,
+                );
+            }
+            TransportIcon::Stop => {
+                painter.rect_filled(
+                    Rect::from_center_size(c, Vec2::new(8.5, 8.5)),
+                    CornerRadius::ZERO,
+                    fg,
+                );
+            }
+            TransportIcon::Next => {
+                painter.add(Shape::convex_polygon(
+                    vec![
+                        c + Vec2::new(-5.0, -4.5),
+                        c + Vec2::new(3.0, 0.0),
+                        c + Vec2::new(-5.0, 4.5),
+                    ],
+                    fg,
+                    Stroke::NONE,
+                ));
+                painter.rect_filled(
+                    Rect::from_center_size(c + Vec2::new(5.0, 0.0), Vec2::new(2.0, 9.0)),
+                    CornerRadius::ZERO,
+                    fg,
+                );
+            }
+            TransportIcon::Eject => {
+                painter.add(Shape::convex_polygon(
+                    vec![
+                        c + Vec2::new(0.0, -5.0),
+                        c + Vec2::new(5.0, 1.0),
+                        c + Vec2::new(-5.0, 1.0),
+                    ],
+                    fg,
+                    Stroke::NONE,
+                ));
+                painter.rect_filled(
+                    Rect::from_center_size(c + Vec2::new(0.0, 3.8), Vec2::new(10.0, 2.2)),
+                    CornerRadius::ZERO,
+                    fg,
+                );
+            }
+        }
 
         if active {
             painter.rect_stroke(
@@ -218,6 +399,104 @@ pub fn draw_transport_button(ui: &mut Ui, symbol: &str, tooltip: &str, active: b
     }
 
     response.on_hover_text(tooltip)
+}
+
+/// Draws a tactile Winamp rectangular horizontal fader slider.
+pub fn draw_winamp_slider(
+    ui: &mut Ui,
+    id: Id,
+    value: &mut f32,
+    range: RangeInclusive<f32>,
+    centered: bool,
+    width: f32,
+) -> Response {
+    let min = *range.start();
+    let max = *range.end();
+    let span = (max - min).max(f32::EPSILON);
+
+    let (rect, mut response) =
+        ui.allocate_exact_size(Vec2::new(width.max(48.0), 16.0), Sense::click_and_drag());
+    let _ = id;
+
+    if (response.clicked() || response.dragged())
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        let frac = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+        let new_val = min + frac * span;
+        if (new_val - *value).abs() > 0.0001 {
+            *value = new_val;
+            response.mark_changed();
+        }
+    }
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let trough = rect.shrink2(Vec2::new(0.0, 4.0));
+        paint_beveled_rect(painter, trough, LCD_BG, true);
+
+        let frac = ((*value - min) / span).clamp(0.0, 1.0);
+        let inner = trough.shrink(1.0);
+
+        if centered {
+            let mid_x = inner.center().x;
+            // Subtle center tick.
+            painter.line_segment(
+                [
+                    Pos2::new(mid_x, trough.top() - 2.0),
+                    Pos2::new(mid_x, trough.bottom() + 2.0),
+                ],
+                Stroke::new(1.0_f32, TEXT_MUTED.linear_multiply(0.5)),
+            );
+            let target_x = inner.left() + inner.width() * frac;
+            let bar = Rect::from_min_max(
+                Pos2::new(mid_x.min(target_x), inner.top()),
+                Pos2::new(mid_x.max(target_x), inner.bottom()),
+            );
+            if bar.width() > 0.5 {
+                painter.rect_filled(bar, CornerRadius::same(1), ACCENT_AMBER);
+            }
+        } else {
+            let fill_w = inner.width() * frac;
+            if fill_w > 0.5 {
+                let fill_color = if frac > 0.85 {
+                    ACCENT_AMBER
+                } else {
+                    LCD_PRIMARY
+                };
+                let bar =
+                    Rect::from_min_max(inner.min, Pos2::new(inner.left() + fill_w, inner.bottom()));
+                painter.rect_filled(bar, CornerRadius::same(1), fill_color);
+            }
+        }
+
+        // Tactile raised metallic rectangular thumb.
+        let thumb_x =
+            (rect.left() + rect.width() * frac).clamp(rect.left() + 5.0, rect.right() - 5.0);
+        let thumb_rect =
+            Rect::from_center_size(Pos2::new(thumb_x, rect.center().y), Vec2::new(10.0, 14.0));
+        let thumb_fill = if response.hovered() || response.dragged() {
+            Color32::from_rgb(0x4E, 0x54, 0x62)
+        } else {
+            CHASSIS_RAISED
+        };
+        paint_beveled_rect(painter, thumb_rect, thumb_fill, false);
+
+        // Center notch grip line on thumb.
+        let notch_color = if response.hovered() || response.dragged() {
+            ACCENT_AMBER
+        } else {
+            DARK_BEVEL
+        };
+        painter.line_segment(
+            [
+                Pos2::new(thumb_rect.center().x, thumb_rect.top() + 3.0),
+                Pos2::new(thumb_rect.center().x, thumb_rect.bottom() - 3.0),
+            ],
+            Stroke::new(1.0_f32, notch_color),
+        );
+    }
+
+    response
 }
 
 #[cfg(test)]

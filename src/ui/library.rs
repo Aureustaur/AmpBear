@@ -1,5 +1,6 @@
 use egui::{CornerRadius, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2};
 
+use crate::spotify::REDIRECT_URI;
 use crate::state::{
     LibrarySort, LibraryState, LibraryTab, TrackMetadata, TrackSource, format_mm_ss,
 };
@@ -13,6 +14,9 @@ use crate::theme::{
 pub struct LibraryActions {
     pub refresh_spotify: bool,
     pub rescan_local: bool,
+    pub browse_local_folder: bool,
+    pub browse_local_file: bool,
+    pub connect_spotify: bool,
     pub select_playlist: Option<String>,
     pub play_track: Option<TrackMetadata>,
     pub toggle_like: Option<(String, bool)>,
@@ -65,7 +69,12 @@ pub fn filter_and_sort_tracks(
 }
 
 /// Renders the compact Winamp-styled tabbed Library (`LIB`).
-pub fn render(ui: &mut Ui, library: &mut LibraryState, spotify_connected: bool) -> LibraryActions {
+pub fn render(
+    ui: &mut Ui,
+    library: &mut LibraryState,
+    spotify_connected: bool,
+    client_id_input: &mut String,
+) -> LibraryActions {
     let mut actions = LibraryActions::default();
 
     let frame = egui::Frame::new()
@@ -90,6 +99,7 @@ pub fn render(ui: &mut Ui, library: &mut LibraryState, spotify_connected: bool) 
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
                 if library.active_tab == LibraryTab::Local {
                     let label = if library.scanning_local {
                         "SCANNING"
@@ -98,6 +108,12 @@ pub fn render(ui: &mut Ui, library: &mut LibraryState, spotify_connected: bool) 
                     };
                     if theme::draw_lcd_pill(ui, label, !library.scanning_local).clicked() {
                         actions.rescan_local = true;
+                    }
+                    if theme::draw_lcd_pill(ui, "FOLDER", false).clicked() {
+                        actions.browse_local_folder = true;
+                    }
+                    if theme::draw_primary_pill(ui, "OPEN").clicked() {
+                        actions.browse_local_file = true;
                     }
                 } else if spotify_connected {
                     let label = if library.loading_spotify_library {
@@ -152,19 +168,14 @@ pub fn render(ui: &mut Ui, library: &mut LibraryState, spotify_connected: bool) 
         ui.add_space(4.0);
 
         // Main content area.
-        let list_height = (ui.available_height() - 48.0).clamp(90.0, 240.0);
+        let list_height = ui.available_height().clamp(110.0, 220.0);
         ScrollArea::vertical()
             .max_height(list_height)
             .auto_shrink([false, false])
             .show(ui, |ui| match library.active_tab {
                 LibraryTab::Playlists => {
                     if !spotify_connected {
-                        ui.label(
-                            RichText::new("Connect Spotify in CFG to browse playlists.")
-                                .monospace()
-                                .size(9.5)
-                                .color(TEXT_MUTED),
-                        );
+                        render_spotify_connect_card(ui, client_id_input, &mut actions);
                         return;
                     }
                     if library.playlists.is_empty() {
@@ -226,12 +237,7 @@ pub fn render(ui: &mut Ui, library: &mut LibraryState, spotify_connected: bool) 
                 }
                 LibraryTab::DailyMixes => {
                     if !spotify_connected {
-                        ui.label(
-                            RichText::new("Connect Spotify in CFG to load Daily Mixes.")
-                                .monospace()
-                                .size(9.5)
-                                .color(TEXT_MUTED),
-                        );
+                        render_spotify_connect_card(ui, client_id_input, &mut actions);
                         return;
                     }
                     let rows = filter_and_sort_tracks(
@@ -253,12 +259,7 @@ pub fn render(ui: &mut Ui, library: &mut LibraryState, spotify_connected: bool) 
                 }
                 LibraryTab::Radio => {
                     if !spotify_connected {
-                        ui.label(
-                            RichText::new("Connect Spotify in CFG to start Track/Artist Radio.")
-                                .monospace()
-                                .size(9.5)
-                                .color(TEXT_MUTED),
-                        );
+                        render_spotify_connect_card(ui, client_id_input, &mut actions);
                         return;
                     }
                     if let Some(ref seed) = library.radio_seed_label {
@@ -294,12 +295,33 @@ pub fn render(ui: &mut Ui, library: &mut LibraryState, spotify_connected: bool) 
                         library.sort_ascending,
                     );
                     if rows.is_empty() {
-                        ui.label(
-                            RichText::new("Add music folders in CFG and click RESCAN.")
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(12.0);
+                            ui.label(
+                                RichText::new("No local audio files indexed yet.")
+                                    .monospace()
+                                    .size(9.5)
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "Drag & drop audio files anywhere onto AmpBear, or choose:",
+                                )
                                 .monospace()
-                                .size(9.5)
+                                .size(8.5)
                                 .color(TEXT_MUTED),
-                        );
+                            );
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(8.0);
+                                if theme::draw_primary_pill(ui, "BROWSE FOLDER").clicked() {
+                                    actions.browse_local_folder = true;
+                                }
+                                if theme::draw_lcd_pill(ui, "OPEN FILE", true).clicked() {
+                                    actions.browse_local_file = true;
+                                }
+                            });
+                        });
                     } else {
                         render_track_rows(ui, library, &rows, &mut actions);
                     }
@@ -312,6 +334,58 @@ pub fn render(ui: &mut Ui, library: &mut LibraryState, spotify_connected: bool) 
     });
 
     actions
+}
+
+fn render_spotify_connect_card(
+    ui: &mut Ui,
+    client_id_input: &mut String,
+    actions: &mut LibraryActions,
+) {
+    let card = egui::Frame::new()
+        .fill(DARK_BEVEL)
+        .stroke(Stroke::new(1.0_f32, ACCENT_AMBER.linear_multiply(0.45)))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(egui::Margin::same(8));
+
+    card.show(ui, |ui| {
+        ui.label(
+            RichText::new("CONNECT SPOTIFY (OAUTH PKCE)")
+                .monospace()
+                .size(10.0)
+                .color(ACCENT_AMBER),
+        );
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("Paste your Spotify Developer Client ID below to control Spotify Connect, Playlists, Mixes & Radio.")
+                .monospace()
+                .size(8.5)
+                .color(TEXT_MUTED),
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(client_id_input)
+                    .hint_text("Spotify Client ID...")
+                    .desired_width((ui.available_width() - 122.0).clamp(110.0, 260.0))
+                    .font(egui::FontId::monospace(9.5)),
+            );
+            if theme::draw_primary_pill(ui, "CONNECT SPOTIFY").clicked() {
+                actions.connect_spotify = true;
+            }
+        });
+        ui.add_space(3.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if theme::draw_lcd_pill(ui, "COPY REDIRECT URI", false).clicked() {
+                actions.copy_text = Some(REDIRECT_URI.to_string());
+            }
+            if theme::draw_lcd_pill(ui, "OPEN DASHBOARD ↗", false).clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(
+                    "https://developer.spotify.com/dashboard",
+                ));
+            }
+        });
+    });
 }
 
 fn render_track_rows(

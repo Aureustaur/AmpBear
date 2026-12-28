@@ -1,14 +1,13 @@
 use std::time::{Duration, Instant};
 
-use egui::{ViewportBuilder, ViewportId};
+use egui::{Vec2, ViewportBuilder, ViewportCommand, ViewportId};
 
 use crate::artwork::ArtCache;
 use crate::config::{self, AppSettings};
 use crate::local_audio;
 use crate::state::{
-    ActiveBackend, AdvanceOutcome, LayoutState, LibraryState, LibraryTab, PlaybackState,
-    PlaybackStatus, PlayerCommand, PlayerEvent, RepeatMode, SpotifyConnectionState, TrackMetadata,
-    TrackSource,
+    ActiveBackend, LayoutState, LibraryState, LibraryTab, PlaybackState, PlaybackStatus,
+    PlayerCommand, PlayerEvent, RepeatMode, SpotifyConnectionState, TrackMetadata, TrackSource,
 };
 use crate::theme;
 use crate::ui::art;
@@ -36,8 +35,6 @@ pub struct AmpBearApp {
     local_spectrum: Option<[f32; 20]>,
     status_notice: Option<String>,
     visualizer: VisualizerState,
-    demo_tracks: Vec<TrackMetadata>,
-    current_track_idx: usize,
     current_local_idx: usize,
     cached_marquee: String,
     marquee_offset: f32,
@@ -50,13 +47,14 @@ impl AmpBearApp {
         theme::apply_winamp_theme(&cc.egui_ctx);
 
         let settings = config::load().unwrap_or_default();
-        let demo_tracks = build_demo_tracks();
-        let initial_track = demo_tracks[0].clone();
+        let initial_track = ready_track();
         let cached_marquee = initial_track.marquee_text();
         let spotify_client_id_input = settings.resolve_spotify_client_id().unwrap_or_default();
         let available_devices = local_audio::list_output_devices();
 
         let layout = LayoutState {
+            show_visualizer: true,
+            show_library: true,
             docked_mode: settings.docked_fallback,
             ..LayoutState::default()
         };
@@ -69,6 +67,7 @@ impl AmpBearApp {
 
         let mut library = LibraryState::default();
         if !settings.local_folders.is_empty() {
+            library.active_tab = LibraryTab::Local;
             library.scanning_local = true;
             worker.send(PlayerCommand::ScanLocalFolders(
                 settings.local_folders.clone(),
@@ -90,8 +89,6 @@ impl AmpBearApp {
             local_spectrum: None,
             status_notice: None,
             visualizer: VisualizerState::default(),
-            demo_tracks,
-            current_track_idx: 0,
             current_local_idx: 0,
             cached_marquee,
             marquee_offset: 0.0,
@@ -107,6 +104,52 @@ impl AmpBearApp {
             self.worker.send(PlayerCommand::FetchAlbumArt {
                 art_key: art_key.clone(),
             });
+        }
+    }
+
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if dropped.is_empty() {
+            return;
+        }
+
+        let mut added_folder = false;
+        let mut first_track: Option<TrackMetadata> = None;
+
+        for file in dropped {
+            let Some(path) = file.path else {
+                continue;
+            };
+            if path.is_dir() {
+                if !self.settings.local_folders.contains(&path) {
+                    self.settings.local_folders.push(path);
+                    self.settings_dirty = true;
+                    added_folder = true;
+                }
+            } else if path.is_file() && local_audio::is_supported_audio(&path) {
+                let track = local_audio::read_single_track(&path);
+                if !self.library.local_tracks.iter().any(|t| t == &track) {
+                    self.library.local_tracks.push(track.clone());
+                }
+                if first_track.is_none() {
+                    first_track = Some(track);
+                }
+            }
+        }
+
+        if added_folder {
+            self.persist_settings_if_dirty();
+            self.layout.show_library = true;
+            self.library.active_tab = LibraryTab::Local;
+            self.library.scanning_local = true;
+            self.worker.send(PlayerCommand::ScanLocalFolders(
+                self.settings.local_folders.clone(),
+            ));
+        }
+        if let Some(track) = first_track {
+            self.layout.show_library = true;
+            self.library.active_tab = LibraryTab::Local;
+            self.play_track(track);
         }
     }
 
@@ -194,6 +237,28 @@ impl AmpBearApp {
                     let count = tracks.len();
                     self.library.local_tracks = tracks;
                     self.status_notice = Some(format!("Indexed {count} local audio track(s)"));
+                }
+                PlayerEvent::FolderPicked(folder) => {
+                    if !self.settings.local_folders.contains(&folder) {
+                        self.settings.local_folders.push(folder);
+                        self.settings_dirty = true;
+                        self.persist_settings_if_dirty();
+                    }
+                    self.layout.show_library = true;
+                    self.library.active_tab = LibraryTab::Local;
+                    self.library.scanning_local = true;
+                    self.worker.send(PlayerCommand::ScanLocalFolders(
+                        self.settings.local_folders.clone(),
+                    ));
+                }
+                PlayerEvent::FilePicked(boxed_track) => {
+                    let track = *boxed_track;
+                    if !self.library.local_tracks.iter().any(|t| t == &track) {
+                        self.library.local_tracks.push(track.clone());
+                    }
+                    self.layout.show_library = true;
+                    self.library.active_tab = LibraryTab::Local;
+                    self.play_track(track);
                 }
                 PlayerEvent::LocalPlaybackUpdated {
                     track,
@@ -294,26 +359,18 @@ impl AmpBearApp {
                 });
             }
             TrackSource::Demo => {
-                self.active_backend = ActiveBackend::Demo;
-                self.local_spectrum = None;
-                self.cached_marquee = track.marquee_text();
-                self.marquee_offset = 0.0;
-                self.playback.set_track(track);
-                self.playback.play();
+                self.reset_to_ready();
             }
         }
     }
 
-    fn switch_demo_track(&mut self, index: usize) {
-        let len = self.demo_tracks.len();
-        if len == 0 {
-            return;
-        }
-        self.current_track_idx = index % len;
-        let next = self.demo_tracks[self.current_track_idx].clone();
-        self.cached_marquee = next.marquee_text();
+    fn reset_to_ready(&mut self) {
+        let ready = ready_track();
+        self.cached_marquee = ready.marquee_text();
         self.marquee_offset = 0.0;
-        self.playback.set_track(next);
+        self.local_spectrum = None;
+        self.playback.set_track(ready);
+        self.playback.status = PlaybackStatus::Stopped;
     }
 
     fn next_local_track(&mut self) {
@@ -352,19 +409,14 @@ impl AmpBearApp {
             ActiveBackend::Spotify if self.spotify_state.is_connected() => {
                 self.worker.send(PlayerCommand::NextTrack);
             }
-            ActiveBackend::Local => {
-                self.next_local_track();
-            }
+            ActiveBackend::Local => self.next_local_track(),
             _ => {
-                let next_idx = if self.playback.shuffle && self.demo_tracks.len() > 1 {
-                    (self.current_track_idx
-                        + 1
-                        + (self.playback.position_ms as usize % (self.demo_tracks.len() - 1)))
-                        % self.demo_tracks.len()
+                if !self.library.local_tracks.is_empty() {
+                    self.next_local_track();
                 } else {
-                    (self.current_track_idx + 1) % self.demo_tracks.len()
-                };
-                self.switch_demo_track(next_idx);
+                    self.status_notice =
+                        Some("Open an audio file (⏏) or Connect Spotify first".to_string());
+                }
             }
         }
     }
@@ -374,19 +426,27 @@ impl AmpBearApp {
             ActiveBackend::Spotify if self.spotify_state.is_connected() => {
                 self.worker.send(PlayerCommand::PreviousTrack);
             }
-            ActiveBackend::Local => {
-                self.prev_local_track();
-            }
+            ActiveBackend::Local => self.prev_local_track(),
             _ => {
-                if self.playback.position_ms > 3_000 {
-                    self.playback.seek_to_ms(0);
-                    self.marquee_offset = 0.0;
-                    return;
+                if !self.library.local_tracks.is_empty() {
+                    self.prev_local_track();
                 }
-                let prev_idx =
-                    (self.current_track_idx + self.demo_tracks.len() - 1) % self.demo_tracks.len();
-                self.switch_demo_track(prev_idx);
             }
+        }
+    }
+
+    fn start_spotify_connect(&mut self) {
+        let client_id = self.spotify_client_id_input.trim().to_string();
+        if client_id.is_empty() {
+            self.layout.show_settings = true;
+            self.status_notice =
+                Some("Paste your Spotify Developer Client ID and click CONNECT".to_string());
+        } else {
+            self.settings.spotify_client_id = Some(client_id.clone());
+            self.settings_dirty = true;
+            self.persist_settings_if_dirty();
+            self.worker
+                .send(PlayerCommand::AuthenticateSpotify { client_id });
         }
     }
 
@@ -396,6 +456,23 @@ impl AmpBearApp {
         }
         if actions.open_settings {
             self.layout.show_settings = true;
+        }
+        if actions.sync_spotify {
+            self.worker.send(PlayerCommand::PollSpotifyNow);
+        }
+        if let Some(url) = actions.copy_auth_url {
+            ctx.copy_text(url);
+            self.status_notice = Some("Copied Spotify authorization URL".to_string());
+        }
+        if actions.open_file {
+            self.worker.send(PlayerCommand::BrowseLocalAudioFile);
+        }
+        if actions.toggle_mini {
+            self.layout.toggle_mini();
+            if self.layout.docked_mode {
+                let target_h = if self.layout.mini_mode { 48.0 } else { 520.0 };
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(540.0, target_h)));
+            }
         }
         if actions.prev_track {
             self.prev_track();
@@ -409,7 +486,13 @@ impl AmpBearApp {
                     self.worker.send(PlayerCommand::Play);
                     self.playback.play();
                 }
-                _ => self.playback.play(),
+                _ => {
+                    if let Some(first) = self.library.local_tracks.first().cloned() {
+                        self.play_track(first);
+                    } else {
+                        self.worker.send(PlayerCommand::BrowseLocalAudioFile);
+                    }
+                }
             }
             self.last_frame = Some(Instant::now());
             ctx.request_repaint_after(FRAME_INTERVAL);
@@ -445,7 +528,9 @@ impl AmpBearApp {
         if actions.next_track {
             self.next_track();
         }
-        if let Some(frac) = actions.seek_fraction {
+        if let Some(frac) = actions.seek_fraction
+            && self.playback.track.duration_ms > 0
+        {
             self.playback.seek_fraction(frac);
             if matches!(
                 self.active_backend,
@@ -469,12 +554,11 @@ impl AmpBearApp {
                     .send(PlayerCommand::SetRepeat(self.playback.repeat));
             }
         }
-        if actions.volume_committed
-            && matches!(
-                self.active_backend,
-                ActiveBackend::Spotify | ActiveBackend::Local
-            )
-        {
+        if actions.volume_changed && self.active_backend == ActiveBackend::Local {
+            self.worker
+                .send(PlayerCommand::SetVolume(self.playback.volume));
+        }
+        if actions.volume_committed && self.active_backend == ActiveBackend::Spotify {
             self.worker
                 .send(PlayerCommand::SetVolume(self.playback.volume));
         }
@@ -482,16 +566,10 @@ impl AmpBearApp {
         self.apply_settings_actions(actions.settings_actions);
         self.apply_library_actions(ctx, actions.library_actions);
 
-        if actions.art_actions.settings_changed {
+        if actions.art_actions.settings_changed || actions.settings_changed {
             self.settings_dirty = true;
         }
-        if actions.art_actions.settings_committed {
-            self.persist_settings_if_dirty();
-        }
-        if actions.settings_changed {
-            self.settings_dirty = true;
-        }
-        if actions.settings_committed {
+        if actions.art_actions.settings_committed || actions.settings_committed {
             self.persist_settings_if_dirty();
         }
     }
@@ -511,6 +589,9 @@ impl AmpBearApp {
                 self.settings.audio_output_device.clone(),
             ));
         }
+        if sa.browse_local_folder {
+            self.worker.send(PlayerCommand::BrowseLocalFolder);
+        }
         if sa.rescan_local {
             self.library.scanning_local = true;
             self.worker.send(PlayerCommand::ScanLocalFolders(
@@ -518,24 +599,13 @@ impl AmpBearApp {
             ));
         }
         if sa.connect_spotify {
-            let client_id = self.spotify_client_id_input.trim().to_string();
-            if client_id.is_empty() {
-                self.status_notice =
-                    Some("Enter a Spotify Developer Client ID before connecting".to_string());
-            } else {
-                self.settings.spotify_client_id = Some(client_id.clone());
-                self.settings_dirty = true;
-                self.persist_settings_if_dirty();
-                self.worker
-                    .send(PlayerCommand::AuthenticateSpotify { client_id });
-            }
+            self.start_spotify_connect();
         }
         if sa.disconnect_spotify {
             self.worker.send(PlayerCommand::DisconnectSpotify);
             if self.active_backend == ActiveBackend::Spotify {
                 self.active_backend = ActiveBackend::Demo;
-                self.switch_demo_track(0);
-                self.playback.status = PlaybackStatus::Stopped;
+                self.reset_to_ready();
             }
         }
         if sa.sync_spotify {
@@ -553,6 +623,15 @@ impl AmpBearApp {
             self.worker.send(PlayerCommand::ScanLocalFolders(
                 self.settings.local_folders.clone(),
             ));
+        }
+        if la.browse_local_folder {
+            self.worker.send(PlayerCommand::BrowseLocalFolder);
+        }
+        if la.browse_local_file {
+            self.worker.send(PlayerCommand::BrowseLocalAudioFile);
+        }
+        if la.connect_spotify {
+            self.start_spotify_connect();
         }
         if let Some(playlist_id) = la.select_playlist {
             self.library.playlist_tracks.clear();
@@ -580,7 +659,7 @@ impl AmpBearApp {
         }
         if let Some(text) = la.copy_text {
             ctx.copy_text(text);
-            self.status_notice = Some("Copied link / path to clipboard".to_string());
+            self.status_notice = Some("Copied to clipboard".to_string());
         }
     }
 
@@ -593,7 +672,8 @@ impl AmpBearApp {
             let id = ViewportId::from_hash_of("ampbear_vis");
             let builder = ViewportBuilder::default()
                 .with_title("AmpBear — Spectrum Visualizer")
-                .with_inner_size([360.0, 140.0])
+                .with_app_id("ampbear")
+                .with_inner_size([380.0, 140.0])
                 .with_min_inner_size([260.0, 110.0]);
             let vis_label = match self.playback.status {
                 PlaybackStatus::Playing => "LIVE 20-BAND",
@@ -617,7 +697,8 @@ impl AmpBearApp {
             let id = ViewportId::from_hash_of("ampbear_cfg");
             let builder = ViewportBuilder::default()
                 .with_title("AmpBear — Settings & Spotify")
-                .with_inner_size([450.0, 400.0])
+                .with_app_id("ampbear")
+                .with_inner_size([460.0, 440.0])
                 .with_min_inner_size([380.0, 320.0]);
             let mut pending = settings::SettingsActions::default();
             ctx.show_viewport_immediate(id, builder, |ctx, _class| {
@@ -648,8 +729,9 @@ impl AmpBearApp {
             let id = ViewportId::from_hash_of("ampbear_lib");
             let builder = ViewportBuilder::default()
                 .with_title("AmpBear — Library")
-                .with_inner_size([460.0, 340.0])
-                .with_min_inner_size([340.0, 220.0]);
+                .with_app_id("ampbear")
+                .with_inner_size([480.0, 360.0])
+                .with_min_inner_size([360.0, 220.0]);
             let mut lib_pending = library::LibraryActions::default();
             ctx.show_viewport_immediate(id, builder, |ctx, _class| {
                 if ctx.input(|i| i.viewport().close_requested()) {
@@ -659,8 +741,12 @@ impl AmpBearApp {
                     .fill(theme::CHASSIS_BG)
                     .inner_margin(egui::Margin::same(6));
                 egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-                    lib_pending =
-                        library::render(ui, &mut self.library, self.spotify_state.is_connected());
+                    lib_pending = library::render(
+                        ui,
+                        &mut self.library,
+                        self.spotify_state.is_connected(),
+                        &mut self.spotify_client_id_input,
+                    );
                 });
             });
             self.apply_library_actions(ctx, lib_pending);
@@ -670,6 +756,7 @@ impl AmpBearApp {
             let id = ViewportId::from_hash_of("ampbear_art");
             let builder = ViewportBuilder::default()
                 .with_title("AmpBear — Album Art")
+                .with_app_id("ampbear")
                 .with_inner_size([290.0, 340.0])
                 .with_min_inner_size([200.0, 240.0]);
             let mut art_pending = art::ArtActions::default();
@@ -701,8 +788,9 @@ impl AmpBearApp {
             let id = ViewportId::from_hash_of("ampbear_mini");
             let builder = ViewportBuilder::default()
                 .with_title("AmpBear — Mini")
-                .with_inner_size([460.0, 44.0])
-                .with_min_inner_size([360.0, 40.0]);
+                .with_app_id("ampbear")
+                .with_inner_size([500.0, 44.0])
+                .with_min_inner_size([380.0, 40.0]);
             let mut mini_actions = DeckActions::default();
             ctx.show_viewport_immediate(id, builder, |ctx, _class| {
                 if ctx.input(|i| i.viewport().close_requested()) {
@@ -714,7 +802,6 @@ impl AmpBearApp {
                 egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
                     transport::render_windowshade_bar(
                         ui,
-                        &mut self.layout,
                         &self.playback,
                         &self.visualizer,
                         &self.cached_marquee,
@@ -742,6 +829,7 @@ impl AmpBearApp {
 impl eframe::App for AmpBearApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_worker_events(ctx);
+        self.handle_dropped_files(ctx);
 
         let now = Instant::now();
         let delta = self
@@ -753,12 +841,6 @@ impl eframe::App for AmpBearApp {
 
         let playing = self.playback.status == PlaybackStatus::Playing;
         if playing {
-            if self.active_backend == ActiveBackend::Demo {
-                let delta_ms = clamped.as_millis() as u64;
-                if self.playback.advance_ms(delta_ms) == AdvanceOutcome::ReachedEndAdvanceNext {
-                    self.next_track();
-                }
-            }
             self.marquee_offset += clamped.as_secs_f32() * MARQUEE_SPEED_PX_PER_SEC;
         }
 
@@ -781,24 +863,19 @@ impl eframe::App for AmpBearApp {
             ctx.request_repaint_after(FRAME_INTERVAL);
         }
 
-        let panel_frame = egui::Frame::central_panel(&ctx.style())
+        // Fixed top Transport Deck — never scrolls away or clips.
+        let deck_frame = egui::Frame::new()
             .fill(theme::CHASSIS_BG)
             .inner_margin(egui::Margin::same(8));
-
-        let actions = egui::CentralPanel::default()
-            .frame(panel_frame)
+        let mut actions = egui::TopBottomPanel::top("ampbear_deck")
+            .frame(deck_frame)
+            .show_separator_line(false)
             .show(ctx, |ui| {
-                transport::render(
+                transport::render_deck_header(
                     ui,
                     &mut self.layout,
                     &mut self.playback,
-                    &mut self.settings,
-                    &mut self.library,
-                    &mut self.art_cache,
                     &self.spotify_state,
-                    &mut self.spotify_client_id_input,
-                    &self.available_devices,
-                    &mut self.new_folder_input,
                     self.status_notice.as_deref(),
                     &self.visualizer,
                     &self.cached_marquee,
@@ -806,6 +883,34 @@ impl eframe::App for AmpBearApp {
                 )
             })
             .inner;
+
+        // Scrollable lower dock for CFG, VIS, LIB, ART.
+        let dock_frame = egui::Frame::central_panel(&ctx.style())
+            .fill(theme::CHASSIS_BG)
+            .inner_margin(egui::Margin {
+                left: 8,
+                right: 8,
+                top: 0,
+                bottom: 8,
+            });
+        egui::CentralPanel::default()
+            .frame(dock_frame)
+            .show(ctx, |ui| {
+                transport::render_docked_modules(
+                    ui,
+                    &mut self.layout,
+                    &self.playback,
+                    &mut self.settings,
+                    &mut self.library,
+                    &mut self.art_cache,
+                    &self.spotify_state,
+                    &mut self.spotify_client_id_input,
+                    &self.available_devices,
+                    &mut self.new_folder_input,
+                    &self.visualizer,
+                    &mut actions,
+                );
+            });
 
         self.apply_deck_actions(ctx, actions);
         self.render_floating_viewports(ctx);
@@ -816,46 +921,18 @@ impl eframe::App for AmpBearApp {
     }
 }
 
-fn build_demo_tracks() -> Vec<TrackMetadata> {
-    vec![
-        TrackMetadata {
-            title: "Midnight LCD Overdrive (Modern Classic Extended Mix)".to_string(),
-            artist: "AmpBear Demo Deck".to_string(),
-            album: "Phase 1 Showcase".to_string(),
-            duration_ms: 214_000,
-            bitrate_kbps: 320,
-            sample_rate_hz: 44_100,
-            channels: 2,
-            source: TrackSource::Demo,
-            art_key: None,
-            external_url: None,
-            artist_id: None,
-        },
-        TrackMetadata {
-            title: "Brushed Metal Pulse".to_string(),
-            artist: "K'Tharr Labs".to_string(),
-            album: "Bear Built Sessions".to_string(),
-            duration_ms: 178_000,
-            bitrate_kbps: 960,
-            sample_rate_hz: 48_000,
-            channels: 2,
-            source: TrackSource::Demo,
-            art_key: None,
-            external_url: None,
-            artist_id: None,
-        },
-        TrackMetadata {
-            title: "Phosphor Peak Hold".to_string(),
-            artist: "Winamp Tribute".to_string(),
-            album: "Night Shift".to_string(),
-            duration_ms: 145_000,
-            bitrate_kbps: 192,
-            sample_rate_hz: 44_100,
-            channels: 1,
-            source: TrackSource::Demo,
-            art_key: None,
-            external_url: None,
-            artist_id: None,
-        },
-    ]
+fn ready_track() -> TrackMetadata {
+    TrackMetadata {
+        title: "Open File (⏏), Drop Audio, or Connect Spotify".to_string(),
+        artist: "Ready".to_string(),
+        album: String::new(),
+        duration_ms: 0,
+        bitrate_kbps: 0,
+        sample_rate_hz: 44_100,
+        channels: 2,
+        source: TrackSource::Demo,
+        art_key: None,
+        external_url: None,
+        artist_id: None,
+    }
 }

@@ -58,7 +58,7 @@ Exec=$BIN_DEST
 Icon=ampbear
 Terminal=false
 Categories=AudioVideo;Audio;Player;
-StartupWMClass=AmpBear
+StartupWMClass=ampbear
 EOF
 chmod 0644 "$DESKTOP_TMP"
 mv -f "$DESKTOP_TMP" "$DESKTOP_DEST"
