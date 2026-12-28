@@ -1,0 +1,9 @@
+/target
+.env
+.env.*
+*.token
+*.token.json
+token_cache*
+.DS_Store
+*.swp
+*.tmp

@@ -1,0 +1,16 @@
+[package]
+name = "ampbear"
+version = "0.1.0"
+edition = "2024"
+authors = ["Aureus K'Tharr"]
+license = "MIT"
+description = "Lightweight native Rust audio player combining Winamp 5.6 Modern Classic UI with Spotify Connect and local library playback"
+repository = "https://github.com/Aureustaur/AmpBear"
+
+[dependencies]
+eframe = "0.31"
+egui = "0.31"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+directories = "6"
+thiserror = "2"

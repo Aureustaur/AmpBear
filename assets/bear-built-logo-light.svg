@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 220 44" width="220" height="44" role="img" aria-label="Bear Built">
+  <rect x="2" y="2" width="216" height="40" rx="6" fill="#F3F4F6" stroke="#181A1F" stroke-width="1.5" />
+  <circle cx="24" cy="22" r="9" fill="#2A2D34" stroke="#D97706" stroke-width="1.5" />
+  <circle cx="17" cy="14" r="3.5" fill="#2A2D34" stroke="#D97706" stroke-width="1.2" />
+  <circle cx="31" cy="14" r="3.5" fill="#2A2D34" stroke="#D97706" stroke-width="1.2" />
+  <circle cx="24" cy="23" r="2" fill="#00AA2B" />
+  <text x="46" y="28" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18" font-weight="700" fill="#181A1F" letter-spacing="2">BEAR BUILT</text>
+</svg>
