@@ -10,6 +10,8 @@ use thiserror::Error;
 pub const MAX_CROSSFADE_MS: u32 = 12_000;
 
 /// Persistent application settings stored in `settings.toml`.
+///
+/// Spotify OAuth tokens are never stored here; they live separately in `spotify.token.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppSettings {
@@ -22,6 +24,7 @@ pub struct AppSettings {
     pub volume: f32,
     pub balance: f32,
     pub docked_fallback: bool,
+    pub spotify_client_id: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -36,12 +39,13 @@ impl Default for AppSettings {
             volume: 0.75,
             balance: 0.0,
             docked_fallback: true,
+            spotify_client_id: None,
         }
     }
 }
 
 impl AppSettings {
-    /// Clamps numeric fields to safe bounds.
+    /// Clamps numeric fields to safe bounds and trims empty Spotify Client ID strings.
     pub fn sanitize(&mut self) {
         self.crossfade_ms = self.crossfade_ms.min(MAX_CROSSFADE_MS);
         self.volume = if self.volume.is_finite() {
@@ -54,7 +58,36 @@ impl AppSettings {
         } else {
             0.0
         };
+        self.spotify_client_id = self
+            .spotify_client_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
     }
+
+    /// Resolves the Spotify PKCE public Client ID from config or environment variables.
+    pub fn resolve_spotify_client_id(&self) -> Option<String> {
+        self.spotify_client_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| env_non_empty("SPOTIFY_CLIENT_ID"))
+            .or_else(|| env_non_empty("RSPOTIFY_CLIENT_ID"))
+    }
+}
+
+/// Returns true when running inside a Wayland session.
+pub fn detect_wayland() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some()
+}
+
+fn env_non_empty(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 #[derive(Debug, Error)]
@@ -82,6 +115,13 @@ pub fn settings_path() -> Result<PathBuf, ConfigError> {
     let dirs =
         ProjectDirs::from("com", "Aureustaur", "AmpBear").ok_or(ConfigError::MissingConfigDir)?;
     Ok(dirs.config_dir().join("settings.toml"))
+}
+
+/// Resolves `<config_dir>/spotify.token.json` via `directories::ProjectDirs`.
+pub fn token_cache_path() -> Result<PathBuf, ConfigError> {
+    let dirs =
+        ProjectDirs::from("com", "Aureustaur", "AmpBear").ok_or(ConfigError::MissingConfigDir)?;
+    Ok(dirs.config_dir().join("spotify.token.json"))
 }
 
 /// Loads and sanitizes settings from `path`, returning defaults when the file does not exist.
@@ -179,6 +219,7 @@ mod tests {
             crossfade_ms: 99_999,
             volume: 2.5,
             balance: -3.0,
+            spotify_client_id: Some("   ".to_string()),
             ..AppSettings::default()
         };
         settings.sanitize();
@@ -186,6 +227,28 @@ mod tests {
         assert_eq!(settings.crossfade_ms, MAX_CROSSFADE_MS);
         assert_eq!(settings.volume, 1.0);
         assert_eq!(settings.balance, -1.0);
+        assert_eq!(settings.spotify_client_id, None);
+    }
+
+    #[test]
+    fn resolve_spotify_client_id_prefers_trimmed_config() {
+        let settings = AppSettings {
+            spotify_client_id: Some("  abc123client  ".to_string()),
+            ..AppSettings::default()
+        };
+        assert_eq!(
+            settings.resolve_spotify_client_id(),
+            Some("abc123client".to_string())
+        );
+    }
+
+    #[test]
+    fn token_cache_path_uses_expected_filename() {
+        let path = token_cache_path().expect("platform config dir");
+        assert_eq!(
+            path.file_name().and_then(|s| s.to_str()),
+            Some("spotify.token.json")
+        );
     }
 
     #[test]
@@ -212,6 +275,7 @@ mod tests {
             volume: 0.42,
             balance: -0.25,
             docked_fallback: true,
+            spotify_client_id: Some("client-id-123".to_string()),
         };
 
         save_to_path(&expected, &path).expect("save settings");

@@ -1,8 +1,10 @@
 mod app;
 mod config;
+mod spotify;
 mod state;
 mod theme;
 mod ui;
+mod worker;
 
 use app::AmpBearApp;
 
@@ -22,6 +24,10 @@ OPTIONS:\n\
     );
 }
 
+fn load_window_icon() -> Option<egui::IconData> {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/ampbear-icon.png")).ok()
+}
+
 fn main() -> eframe::Result<()> {
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
@@ -37,11 +43,16 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("AmpBear")
+        .with_inner_size([460.0, 210.0])
+        .with_min_inner_size([420.0, 170.0]);
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("AmpBear")
-            .with_inner_size([460.0, 210.0])
-            .with_min_inner_size([420.0, 170.0]),
+        viewport,
         ..Default::default()
     };
 
@@ -50,4 +61,16 @@ fn main() -> eframe::Result<()> {
         native_options,
         Box::new(|cc| Ok(Box::new(AmpBearApp::new(cc)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_window_icon_loads_256x256() {
+        let icon = load_window_icon().expect("embedded PNG icon must decode");
+        assert_eq!(icon.width, 256);
+        assert_eq!(icon.height, 256);
+    }
 }

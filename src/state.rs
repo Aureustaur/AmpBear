@@ -59,6 +59,27 @@ pub enum PlaybackStatus {
     Paused,
 }
 
+/// Connection state for Spotify OAuth PKCE & Connect control.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SpotifyConnectionState {
+    #[default]
+    Disconnected,
+    Authorizing {
+        auth_url: String,
+    },
+    Connected {
+        user_name: String,
+        device_name: Option<String>,
+    },
+    Error(String),
+}
+
+impl SpotifyConnectionState {
+    pub fn is_connected(&self) -> bool {
+        matches!(self, Self::Connected { .. })
+    }
+}
+
 /// Display metadata for the active track.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackMetadata {
@@ -97,6 +118,16 @@ impl TrackMetadata {
 
     pub fn bitrate_label(&self) -> String {
         format!("{} kbps", self.bitrate_kbps)
+    }
+
+    /// Produces a stable lightweight seed for the fallback visualizer animation.
+    pub fn visual_seed(&self) -> u64 {
+        self.title
+            .bytes()
+            .chain(self.artist.bytes())
+            .fold(0xCBF2_9CE4_8422_2325_u64, |acc, b| {
+                (acc ^ u64::from(b)).wrapping_mul(0x0100_0000_01B3)
+            })
     }
 }
 
@@ -143,6 +174,10 @@ impl LayoutState {
 
     pub fn toggle_mini(&mut self) {
         self.mini_mode = !self.mini_mode;
+    }
+
+    pub fn toggle_docked(&mut self) {
+        self.docked_mode = !self.docked_mode;
     }
 
     pub fn any_docked_module_open(&self) -> bool {
@@ -265,11 +300,14 @@ pub fn format_mm_ss(ms: u64) -> String {
     format!("{minutes:02}:{seconds:02}")
 }
 
-/// Phase 2-ready UI → Worker command channel message.
+/// UI → Worker command channel message.
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub enum PlayerCommand {
-    AuthenticateSpotify,
+    RestoreSpotifySession { client_id: String },
+    AuthenticateSpotify { client_id: String },
+    DisconnectSpotify,
+    PollSpotifyNow,
     Play,
     Pause,
     Stop,
@@ -283,16 +321,21 @@ pub enum PlayerCommand {
     LoadTrack(TrackSource),
 }
 
-/// Phase 2-ready Worker → UI event channel message.
+/// Worker → UI event channel message.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub enum PlayerEvent {
-    SpotifyAuthStatus(String),
-    PlaybackUpdated {
+    SpotifyStateChanged(SpotifyConnectionState),
+    PlaybackSynced {
         track: TrackMetadata,
         status: PlaybackStatus,
         position_ms: u64,
+        shuffle: bool,
+        repeat: RepeatMode,
+        volume: Option<f32>,
+        device_name: Option<String>,
     },
+    SpotifyNoActivePlayback,
+    Notice(String),
     Error(String),
 }
 
@@ -317,6 +360,7 @@ mod tests {
     fn layout_toggles_flip_flags() {
         let mut layout = LayoutState::default();
         assert!(!layout.any_docked_module_open());
+        assert!(layout.docked_mode);
         layout.toggle_vis();
         assert!(layout.show_visualizer);
         assert!(layout.any_docked_module_open());
@@ -324,10 +368,12 @@ mod tests {
         layout.toggle_art();
         layout.toggle_cfg();
         layout.toggle_mini();
+        layout.toggle_docked();
         assert!(layout.show_library);
         assert!(layout.show_art);
         assert!(layout.show_settings);
         assert!(layout.mini_mode);
+        assert!(!layout.docked_mode);
         layout.toggle_vis();
         assert!(!layout.show_visualizer);
     }

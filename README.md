@@ -1,7 +1,7 @@
 <div align="center">
   <a id="readme-top"></a>
   <h1>
-    <img src="assets/ampbear-logo.svg" alt="AmpBear" width="440" />
+    <img src="assets/ampbear-logo.jpg" alt="AmpBear" width="440" />
   </h1>
 
   **Winamp 5.6 Modern Classic meets Spotify Connect and local audio. No account bloat, no AI, no nonsense.**
@@ -21,16 +21,17 @@
 
 ---
 
-AmpBear (`v0.1.0`) is a lightweight, native Rust audio player combining the **Winamp 5.6 "Modern Classic"** modular aesthetic with planned **Spotify Connect** streaming control and **local music library** playback. Built with `eframe`/`egui` (`edition = "2024"`), it targets Linux, macOS, and Windows without Electron RAM or CPU overhead.
+AmpBear (`v0.1.0`) is a lightweight, native Rust audio player combining the **Winamp 5.6 "Modern Classic"** modular aesthetic with **Spotify Connect** streaming control and planned **local music library** playback. Built with `eframe`/`egui` (`edition = "2024"`) and a dedicated `tokio` async worker, it targets Linux, macOS, and Windows without Electron RAM or CPU overhead.
 
-The shipped binary runs locally with zero telemetry, zero embedded AI/ML runtime, and atomic TOML configuration persistence under your OS config directory. For release notes, upcoming phases, and security guarantees, see [CHANGELOG.md](CHANGELOG.md), [ROADMAP.md](ROADMAP.md), and [SECURITY.md](SECURITY.md).
+The shipped binary runs with zero telemetry, zero embedded AI/ML runtime, and atomic TOML configuration persistence under your OS config directory. For release notes, upcoming phases, and security guarantees, see [CHANGELOG.md](CHANGELOG.md), [ROADMAP.md](ROADMAP.md), and [SECURITY.md](SECURITY.md).
 
 ## Highlights
 
 - **Winamp 5.6 Modern Classic Theme:** Dark brushed-metal chassis (`#2A2D34`), recessed bevels (`#181A1F`), black LCD display (`#050705`), lime-green readouts (`#00FF41`), and amber status pills (`#FFB800`).
 - **Tactile Transport Deck:** Digital `MM:SS` LCD clock, clipped scrolling track marquee, bitrate/sample-rate/channel/source pills, interactive seek bar, 5-button transport cluster (`|<`, `>`, `||`, `[]`, `>|`), shuffle/repeat toggles, and volume/balance sliders.
-- **Modular Layout Toggles:** Top bar switches (`VIS`, `LIB`, `ART`, `CFG`, and WindowShade `_`) drive `LayoutState` with docked Wayland-safe fallback panels ready for upcoming visualizer, library, art, and settings phases.
-- **Idle-Friendly Rendering:** Repaint ticks run only during active playback so paused or stopped decks consume near-zero CPU.
+- **Spotify OAuth PKCE & Connect Control:** Dedicated `tokio` worker handles browser PKCE login (`http://127.0.0.1:8888/callback`), silent token refresh (`spotify.token.json`), Connect playback polling, and remote transport commands.
+- **20-Band Spectrum Visualizer & WindowShade:** Segmented lime/amber/red analyzer with peak-hold caps, plus a compact single-bar mini-player with a 6-bar live meter.
+- **Modular Viewports with Wayland Fallback:** Top bar toggles (`VIS`, `LIB`, `ART`, `CFG`, `DCK`/`FLT`, `_`) switch between docked Wayland-safe panels and detachable OS windows.
 - **Atomic Config Persistence:** Saves `settings.toml` via write-to-temp plus rename under `directories::ProjectDirs::from("com", "Aureustaur", "AmpBear")`, clamping `crossfade_ms` (`0..=12_000`), `volume`, and `balance`.
 
 <div align="right"><a href="#readme-top">↑ Back to top</a></div>
@@ -55,9 +56,9 @@ The shipped binary runs locally with zero telemetry, zero embedded AI/ML runtime
 > **Core Philosophy:** Looks like Winamp, acts like Spotify, uses native Rust resources instead of a bundled browser engine.
 
 - **Zero Electron bloat:** Immediate-mode `egui` renders directly via native windowing and GPU backends.
-- **Modular by design:** Toggle or collapse modules (`VIS`, `LIB`, `ART`, `CFG`, WindowShade mini-mode) with docked fallbacks for Wayland compositors.
-- **Respects your music and privacy:** Planned Spotify integration uses OAuth PKCE and Connect playback control only—never stream downloading or decryption.
-- **Local-first foundation:** Atomic TOML settings and upcoming `walkdir` + `lofty` + `symphonia` + `rodio` local audio support live cleanly behind `TrackSource`.
+- **Modular by design:** Detach modules into OS windows (`FLT`) or keep them docked (`DCK`) on Wayland compositors.
+- **Streaming-only Spotify control:** Uses OAuth PKCE and Spotify Connect Web API—never stream downloading or decryption.
+- **Idle-friendly rendering:** Repaint ticks run only during active playback or visualizer decay so stopped decks stay near-zero CPU.
 
 <div align="right"><a href="#readme-top">↑ Back to top</a></div>
 
@@ -65,28 +66,33 @@ The shipped binary runs locally with zero telemetry, zero embedded AI/ML runtime
 
 ```mermaid
 flowchart TD
-    Main["main.rs (CLI + eframe)"] --> App["app.rs (AmpBearApp)"]
+    Main["main.rs (CLI + Icon + eframe)"] --> App["app.rs (AmpBearApp)"]
     App --> Theme["theme.rs (Winamp 5.6 Visuals)"]
     App --> Config["config.rs (Atomic settings.toml)"]
     App --> State["state.rs (LayoutState + PlaybackState)"]
-    App --> UI["ui/transport.rs (Deck + Docked Modules)"]
-    State -. "Phase 2 channels" .-> Worker["tokio Worker (Planned)"]
+    App --> UI["ui/ (transport, visualizer, settings)"]
+    App <--> Worker["worker.rs (tokio WorkerBridge)"]
+    Worker --> Spotify["spotify.rs (OAuth PKCE + Connect)"]
 ```
 
 | Path | Responsibility |
 | :--- | :--- |
-| `src/main.rs` | CLI flag handling (`--help`, `--version`) and `eframe::run_native` bootstrap |
-| `src/app.rs` | Main `AmpBearApp` state loop, demo track deck, repaint scheduling, and exit save |
+| `src/main.rs` | CLI flag handling (`--help`, `--version`), embedded PNG window icon, and `eframe::run_native` bootstrap |
+| `src/app.rs` | Main `AmpBearApp` loop, worker event drain, demo/Spotify routing, and detachable viewport orchestration |
+| `src/worker.rs` | Dedicated `tokio` background runtime thread with non-blocking `PlayerCommand` / `PlayerEvent` channels |
+| `src/spotify.rs` | `rspotify` OAuth PKCE loopback flow (`127.0.0.1:8888/callback`), token cache/refresh, and Connect API calls |
 | `src/theme.rs` | Exact Winamp 5.6 Modern Classic palette, `egui::Visuals`, and retro draw helpers |
-| `src/config.rs` | `AppSettings` schema, validation clamping, and atomic `settings.toml` I/O |
-| `src/state.rs` | `TrackSource`, `RepeatMode`, `PlaybackState`, `LayoutState`, and Phase 2 channel stubs |
-| `src/ui/transport.rs` | Transport Deck, LCD clock, scrolling marquee, pills, seek/vol/bal, and docked slots |
+| `src/config.rs` | `AppSettings` schema, validation clamping, token path lookup, and atomic `settings.toml` I/O |
+| `src/state.rs` | `TrackSource`, `RepeatMode`, `PlaybackState`, `SpotifyConnectionState`, `LayoutState`, and channel enums |
+| `src/ui/transport.rs` | Transport Deck, LCD clock, marquee, pills, seek/vol/bal, status strip, and WindowShade mini bar |
+| `src/ui/visualizer.rs` | 20-band segmented spectrum visualizer with peak-hold caps and 6-bar mini meter |
+| `src/ui/settings.rs` | Spotify Connect PKCE controls, `DCK`/`FLT` layout toggle, and audio preference controls |
 
 <details>
 <summary><strong>Module Map & Planned Phases</strong></summary>
 
-- **Current (`v0.1.0` — Phase 1):** Native `eframe`/`egui` shell, Winamp 5.6 theme, interactive Transport Deck with built-in demo tracks, `LayoutState` docked previews, WindowShade mini strip, and atomic `settings.toml` persistence.
-- **Planned (Phases 2–5):** Dedicated `tokio` worker thread communicating via `PlayerCommand` / `PlayerEvent` channels, `rspotify` OAuth PKCE + Connect polling, detachable multi-viewports, 16–24 band FFT spectrum visualizer, tabbed library (`Playlists`, `Daily Mixes`, `Radio`, `Local`), LRU album art cache, local audio engine (`walkdir`, `lofty`, `symphonia`, `rodio`), and full Settings UI.
+- **Current (`v0.1.0` — Phases 1–3):** Native `eframe`/`egui` shell, Winamp 5.6 theme, Transport Deck, dedicated `tokio` worker, Spotify OAuth PKCE & Connect playback control, detachable multi-viewports (`DCK`/`FLT`), 20-band Spectrum Visualizer, WindowShade mini-player, Settings/Spotify panel, and atomic `settings.toml` persistence.
+- **Planned (Phases 4–5):** Tabbed library (`Playlists`, `Daily Mixes`, `Radio`, `Local`), LRU album art cache with Canvas flag, artist/track drill-downs, right-click context menus, and local audio engine (`walkdir`, `lofty`, `symphonia`, `rodio`) with audio output device picker.
 
 </details>
 
@@ -101,6 +107,15 @@ cargo build --release --locked
 cargo run --release --locked
 ```
 
+Install locally (binary, 256×256 icon, and `.desktop` launcher under `~/.local`) and keep the local install synced automatically on every commit or merge:
+
+```bash
+bash scripts/install-local.sh
+bash scripts/install-git-hooks.sh
+```
+
+Set `AMPBEAR_SKIP_LOCAL_SYNC=1` for a single commit/merge if you want to skip the automatic local reinstall.
+
 Run checks and unit tests:
 
 ```bash
@@ -108,6 +123,8 @@ cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
+
+To connect Spotify, create an app in the Spotify Developer Dashboard with redirect URI `http://127.0.0.1:8888/callback`, paste its public Client ID into `CFG` (Settings) or export `SPOTIFY_CLIENT_ID`, and click **CONNECT**.
 
 <div align="right"><a href="#readme-top">↑ Back to top</a></div>
 
@@ -137,10 +154,10 @@ OPTIONS:
 | Phase | Scope | Status |
 | :--- | :--- | :--- |
 | **Phase 1** | Core shell, Winamp 5.6 theme, Transport Deck, `LayoutState`, atomic config | Complete (`v0.1.0`) |
-| **Phase 2** | Dedicated `tokio` worker, `rspotify` OAuth PKCE, Spotify Connect control | Planned |
-| **Phase 3** | Detachable multi-viewports, Wayland fallback, Spectrum Visualizer, WindowShade | Planned |
+| **Phase 2** | Dedicated `tokio` worker, `rspotify` OAuth PKCE, Spotify Connect control | Complete (`v0.1.0`) |
+| **Phase 3** | Detachable multi-viewports, Wayland fallback, Spectrum Visualizer, WindowShade | Complete (`v0.1.0`) |
 | **Phase 4** | Tabbed library, LRU album art cache, drill-downs, context menus | Planned |
-| **Phase 5** | Local library scanner/decoder (`walkdir`, `lofty`, `symphonia`, `rodio`) & Settings UI | Planned |
+| **Phase 5** | Local library scanner/decoder (`walkdir`, `lofty`, `symphonia`, `rodio`) & device picker | Planned |
 
 See [ROADMAP.md](ROADMAP.md) for checklist details and [CHANGELOG.md](CHANGELOG.md) for version history.
 
@@ -149,16 +166,16 @@ See [ROADMAP.md](ROADMAP.md) for checklist details and [CHANGELOG.md](CHANGELOG.
 ## FAQ
 
 <details>
-<summary><strong>Does AmpBear play real audio yet in v0.1.0?</strong></summary>
+<summary><strong>Do I need Spotify Premium to control playback?</strong></summary>
 
-Not yet. `v0.1.0` completes Phase 1: the native shell, retro theme, interactive Transport Deck with demo tracks, `LayoutState` module toggles, and atomic `settings.toml` persistence. Spotify Connect control lands in Phase 2, and local FLAC/MP3/OGG/WAV/M4A/Opus playback lands in Phase 5.
+Yes. Spotify's Web API requires Premium for remote Spotify Connect transport control (`play`, `pause`, `seek`, `next`, `previous`, `volume`, `shuffle`, `repeat`). Without connecting Spotify, AmpBear still runs its built-in demo deck so you can test the UI and visualizer immediately.
 
 </details>
 
 <details>
-<summary><strong>Will AmpBear download or cache encrypted Spotify audio?</strong></summary>
+<summary><strong>Does AmpBear download or cache encrypted Spotify audio?</strong></summary>
 
-No. Planned Spotify integration is strictly streaming control via OAuth PKCE and Spotify Connect Web API.
+No. Spotify integration is strictly streaming control via OAuth PKCE and Spotify Connect Web API.
 
 </details>
 
@@ -196,8 +213,8 @@ Copyright (c) 2026 **Aureus K'Tharr**. Licensed under the [MIT License](LICENSE)
 <summary><strong>Acknowledgements & Environment</strong></summary>
 
 - **Primary Authors:** **Morgan Lowe** & **Aureus K'Tharr**
-- **AI Model Collaborators:** Used during development assistance; the shipped AmpBear application runs deterministically offline with zero bundled AI or ML models.
-- **Core Stack:** Rust (`edition = "2024"`), `eframe`, `egui`, `serde`, `toml`, `directories`, and `thiserror`.
+- **AI Model Collaborators:** Used during development assistance; the shipped AmpBear application runs deterministically with zero bundled AI or ML models.
+- **Core Stack:** Rust (`edition = "2024"`), `eframe`, `egui`, `tokio`, `rspotify`, `reqwest`, `open`, `chrono`, `url`, `serde`, `serde_json`, `toml`, `directories`, and `thiserror`.
 - **Reference Dev Machine:** `"Frank"`
 
 </details>

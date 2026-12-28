@@ -2,11 +2,14 @@ use egui::{
     Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
-use crate::state::{LayoutState, PlaybackState, PlaybackStatus};
+use crate::config::AppSettings;
+use crate::state::{LayoutState, PlaybackState, PlaybackStatus, SpotifyConnectionState};
 use crate::theme::{
     self, ACCENT_AMBER, AMBER_BG, CHASSIS_BG, CHASSIS_RAISED, DARK_BEVEL, LCD_BG, LCD_DIM,
     LCD_PILL_BG, LCD_PRIMARY, TEXT_MUTED, TEXT_PRIMARY,
 };
+use crate::ui::settings::{self, SettingsActions};
+use crate::ui::visualizer::{self, VisualizerState};
 
 /// User actions emitted by the Transport Deck during a frame.
 #[derive(Debug, Default)]
@@ -17,40 +20,136 @@ pub struct DeckActions {
     pub stop: bool,
     pub next_track: bool,
     pub seek_fraction: Option<f32>,
+    pub toggle_shuffle: bool,
+    pub cycle_repeat: bool,
+    pub volume_committed: bool,
+    pub dismiss_notice: bool,
+    pub open_settings: bool,
+    pub settings_actions: SettingsActions,
     pub settings_changed: bool,
     pub settings_committed: bool,
 }
 
 /// Renders either the full Transport Deck or the compact WindowShade mini bar.
+#[allow(clippy::too_many_arguments)]
 pub fn render(
     ui: &mut Ui,
     layout: &mut LayoutState,
     playback: &mut PlaybackState,
+    settings: &mut AppSettings,
+    spotify_state: &SpotifyConnectionState,
+    client_id_input: &mut String,
+    status_notice: Option<&str>,
+    visualizer: &VisualizerState,
     marquee_text: &str,
     marquee_offset: f32,
 ) -> DeckActions {
     let mut actions = DeckActions::default();
 
-    if layout.mini_mode {
-        render_windowshade_bar(ui, layout, playback, marquee_text, &mut actions);
-    } else {
-        render_top_bar(ui, layout, playback.status);
-        ui.add_space(4.0);
-        render_lcd_panel(ui, playback, marquee_text, marquee_offset);
-        ui.add_space(5.0);
-        render_seek_bar(ui, playback, &mut actions);
-        ui.add_space(5.0);
-        render_controls_row(ui, playback, &mut actions);
-        ui.add_space(4.0);
-        render_volume_balance_row(ui, playback, &mut actions);
+    if layout.mini_mode && layout.docked_mode {
+        render_windowshade_bar(ui, layout, playback, visualizer, marquee_text, &mut actions);
+        return actions;
     }
 
-    if layout.any_docked_module_open() && !layout.mini_mode {
+    render_top_bar(ui, layout, playback.status);
+    ui.add_space(4.0);
+    render_lcd_panel(ui, playback, marquee_text, marquee_offset);
+    ui.add_space(5.0);
+    render_seek_bar(ui, playback, &mut actions);
+    ui.add_space(5.0);
+    render_controls_row(ui, playback, &mut actions);
+    ui.add_space(4.0);
+    render_volume_balance_row(ui, playback, &mut actions);
+
+    if should_show_status_strip(spotify_state, status_notice) {
+        ui.add_space(4.0);
+        render_status_strip(ui, spotify_state, status_notice, &mut actions);
+    }
+
+    if layout.docked_mode && layout.any_docked_module_open() {
         ui.add_space(6.0);
-        render_docked_modules(ui, layout);
+        render_docked_modules(
+            ui,
+            layout,
+            playback.status,
+            settings,
+            spotify_state,
+            client_id_input,
+            visualizer,
+            &mut actions,
+        );
     }
 
     actions
+}
+
+fn should_show_status_strip(
+    spotify_state: &SpotifyConnectionState,
+    status_notice: Option<&str>,
+) -> bool {
+    status_notice.is_some() || !matches!(spotify_state, SpotifyConnectionState::Disconnected)
+}
+
+fn render_status_strip(
+    ui: &mut Ui,
+    spotify_state: &SpotifyConnectionState,
+    status_notice: Option<&str>,
+    actions: &mut DeckActions,
+) {
+    let (label, color, is_notice) = if let Some(notice) = status_notice {
+        (notice.to_string(), ACCENT_AMBER, true)
+    } else {
+        match spotify_state {
+            SpotifyConnectionState::Authorizing { .. } => (
+                "Spotify auth open in browser — waiting for callback...".to_string(),
+                ACCENT_AMBER,
+                false,
+            ),
+            SpotifyConnectionState::Connected {
+                user_name,
+                device_name,
+            } => {
+                let dev = device_name.as_deref().unwrap_or("No active device");
+                (format!("Spotify: {user_name} • {dev}"), LCD_PRIMARY, false)
+            }
+            SpotifyConnectionState::Error(err) => (err.clone(), ACCENT_AMBER, false),
+            SpotifyConnectionState::Disconnected => return,
+        }
+    };
+
+    let width = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 16.0), Sense::click());
+    if resp.clicked() {
+        if is_notice {
+            actions.dismiss_notice = true;
+        } else {
+            actions.open_settings = true;
+        }
+    }
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(2), LCD_BG);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(2),
+            Stroke::new(1.0_f32, DARK_BEVEL),
+            StrokeKind::Inside,
+        );
+        let clipped = painter.with_clip_rect(rect.shrink2(Vec2::new(6.0, 0.0)));
+        clipped.text(
+            Pos2::new(rect.left() + 6.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::monospace(8.5),
+            color,
+        );
+    }
+    resp.on_hover_text(if is_notice {
+        "Click to dismiss"
+    } else {
+        "Click to open Spotify Settings (CFG)"
+    });
 }
 
 fn render_top_bar(ui: &mut Ui, layout: &mut LayoutState, status: PlaybackStatus) {
@@ -78,7 +177,7 @@ fn render_top_bar(ui: &mut Ui, layout: &mut LayoutState, status: PlaybackStatus)
     }
 
     let toggles_rect = Rect::from_min_max(
-        Pos2::new(bar_rect.right() - 188.0, bar_rect.top() + 2.0),
+        Pos2::new(bar_rect.right() - 228.0, bar_rect.top() + 2.0),
         Pos2::new(bar_rect.right() - 3.0, bar_rect.bottom() - 2.0),
     );
     ui.allocate_new_ui(
@@ -93,8 +192,15 @@ fn render_top_bar(ui: &mut Ui, layout: &mut LayoutState, status: PlaybackStatus)
             {
                 layout.toggle_mini();
             }
+            let mode_label = if layout.docked_mode { "DCK" } else { "FLT" };
+            if theme::draw_lcd_pill(ui, mode_label, !layout.docked_mode)
+                .on_hover_text("Toggle Docked (Wayland-safe) vs Floating Viewports")
+                .clicked()
+            {
+                layout.toggle_docked();
+            }
             if theme::draw_lcd_pill(ui, "CFG", layout.show_settings)
-                .on_hover_text("Toggle Settings panel")
+                .on_hover_text("Toggle Settings & Spotify panel")
                 .clicked()
             {
                 layout.toggle_cfg();
@@ -137,7 +243,6 @@ fn render_lcd_panel(
     let painter = ui.painter();
     theme::paint_beveled_rect(painter, lcd_rect, LCD_BG, true);
 
-    // Subtle divider between clock block and marquee/spec block.
     let divider_x = lcd_rect.left() + 108.0;
     painter.line_segment(
         [
@@ -147,7 +252,6 @@ fn render_lcd_panel(
         Stroke::new(1.0_f32, LCD_DIM),
     );
 
-    // Left block: state glyph + large digital MM:SS clock + duration.
     let glyph = match playback.status {
         PlaybackStatus::Playing => "▶",
         PlaybackStatus::Paused => "❚❚",
@@ -181,7 +285,6 @@ fn render_lcd_panel(
         LCD_PRIMARY,
     );
 
-    // Right block top: clipped scrolling marquee track title.
     let marquee_rect = Rect::from_min_max(
         Pos2::new(divider_x + 8.0, lcd_rect.top() + 7.0),
         Pos2::new(lcd_rect.right() - 8.0, lcd_rect.top() + 29.0),
@@ -223,7 +326,6 @@ fn render_lcd_panel(
         );
     }
 
-    // Right block bottom: bitrate, sample rate, channel, and source pills.
     let pills_rect = Rect::from_min_max(
         Pos2::new(divider_x + 8.0, lcd_rect.top() + 34.0),
         Pos2::new(lcd_rect.right() - 8.0, lcd_rect.bottom() - 7.0),
@@ -257,7 +359,7 @@ fn render_seek_bar(ui: &mut Ui, playback: &PlaybackState, actions: &mut DeckActi
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(available_width, 14.0), Sense::click_and_drag());
 
-    if (response.clicked() || response.dragged())
+    if (response.clicked() || response.drag_stopped())
         && let Some(pos) = response.interact_pointer_pos()
     {
         let frac = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
@@ -272,7 +374,15 @@ fn render_seek_bar(ui: &mut Ui, playback: &PlaybackState, actions: &mut DeckActi
     let trough = rect.shrink2(Vec2::new(0.0, 3.0));
     theme::paint_beveled_rect(painter, trough, LCD_BG, true);
 
-    let frac = playback.progress_fraction();
+    let frac = if response.dragged() {
+        response
+            .interact_pointer_pos()
+            .map(|p| ((p.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0))
+            .unwrap_or_else(|| playback.progress_fraction())
+    } else {
+        playback.progress_fraction()
+    };
+
     let fill_w = (trough.width() - 2.0) * frac;
     if fill_w > 0.0 {
         let fill_rect = Rect::from_min_max(
@@ -298,7 +408,7 @@ fn render_seek_bar(ui: &mut Ui, playback: &PlaybackState, actions: &mut DeckActi
     theme::paint_beveled_rect(painter, thumb_rect, thumb_fill, false);
 }
 
-fn render_controls_row(ui: &mut Ui, playback: &mut PlaybackState, actions: &mut DeckActions) {
+fn render_controls_row(ui: &mut Ui, playback: &PlaybackState, actions: &mut DeckActions) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         if theme::draw_transport_button(ui, "|<", "Previous / Restart track", false).clicked() {
@@ -339,13 +449,13 @@ fn render_controls_row(ui: &mut Ui, playback: &mut PlaybackState, actions: &mut 
                 .on_hover_text("Cycle repeat mode (Off / All / One)")
                 .clicked()
             {
-                playback.repeat.cycle();
+                actions.cycle_repeat = true;
             }
             if theme::draw_lcd_pill(ui, "SHF", playback.shuffle)
                 .on_hover_text("Toggle shuffle")
                 .clicked()
             {
-                playback.shuffle = !playback.shuffle;
+                actions.toggle_shuffle = true;
             }
         });
     });
@@ -356,7 +466,7 @@ fn render_volume_balance_row(ui: &mut Ui, playback: &mut PlaybackState, actions:
         ui.spacing_mut().item_spacing.x = 6.0;
 
         ui.label(
-            egui::RichText::new("VOL")
+            RichText::new("VOL")
                 .monospace()
                 .size(10.0)
                 .color(TEXT_MUTED),
@@ -371,9 +481,10 @@ fn render_volume_balance_row(ui: &mut Ui, playback: &mut PlaybackState, actions:
         }
         if vol_resp.drag_stopped() {
             actions.settings_committed = true;
+            actions.volume_committed = true;
         }
         ui.label(
-            egui::RichText::new(format!("{:3}%", (playback.volume * 100.0).round() as u32))
+            RichText::new(format!("{:3}%", (playback.volume * 100.0).round() as u32))
                 .monospace()
                 .size(10.0)
                 .color(LCD_PRIMARY),
@@ -390,7 +501,7 @@ fn render_volume_balance_row(ui: &mut Ui, playback: &mut PlaybackState, actions:
                 format!("R{}", (playback.balance * 100.0).round() as u32)
             };
             ui.label(
-                egui::RichText::new(bal_label)
+                RichText::new(bal_label)
                     .monospace()
                     .size(10.0)
                     .color(ACCENT_AMBER),
@@ -413,7 +524,7 @@ fn render_volume_balance_row(ui: &mut Ui, playback: &mut PlaybackState, actions:
             }
 
             ui.label(
-                egui::RichText::new("BAL")
+                RichText::new("BAL")
                     .monospace()
                     .size(10.0)
                     .color(TEXT_MUTED),
@@ -422,10 +533,12 @@ fn render_volume_balance_row(ui: &mut Ui, playback: &mut PlaybackState, actions:
     });
 }
 
-fn render_windowshade_bar(
+/// Renders the compact single-row WindowShade Mini-Player strip.
+pub fn render_windowshade_bar(
     ui: &mut Ui,
     layout: &mut LayoutState,
     playback: &PlaybackState,
+    visualizer: &VisualizerState,
     marquee_text: &str,
     actions: &mut DeckActions,
 ) {
@@ -458,15 +571,17 @@ fn render_windowshade_bar(
                 actions.next_track = true;
             }
 
+            visualizer::render_mini_meter(ui, visualizer);
+
             ui.label(
-                egui::RichText::new(playback.formatted_elapsed())
+                RichText::new(playback.formatted_elapsed())
                     .monospace()
                     .size(12.0)
                     .color(LCD_PRIMARY),
             );
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new(marquee_text)
+                    RichText::new(marquee_text)
                         .monospace()
                         .size(10.5)
                         .color(TEXT_PRIMARY),
@@ -486,59 +601,77 @@ fn render_windowshade_bar(
     );
 }
 
-fn render_docked_modules(ui: &mut Ui, layout: &LayoutState) {
-    let modules = [
-        (
-            layout.show_visualizer,
-            "SPECTRUM VISUALIZER",
-            "Phase 3 — 16-24 band segmented FFT bars with peak-hold caps",
-        ),
-        (
-            layout.show_library,
-            "LIBRARY",
-            "Phase 4 — Playlists, Daily Mixes, Radio, and Local tabs",
-        ),
-        (
-            layout.show_art,
-            "ALBUM ART",
-            "Phase 4 — High-res LRU cover cache & optional Canvas feed",
-        ),
-        (
-            layout.show_settings,
-            "SETTINGS",
-            "Phase 5 — Bitrate, crossfade (0-12000 ms), gapless, device, folders",
-        ),
-    ];
+#[allow(clippy::too_many_arguments)]
+fn render_docked_modules(
+    ui: &mut Ui,
+    layout: &mut LayoutState,
+    status: PlaybackStatus,
+    settings: &mut AppSettings,
+    spotify_state: &SpotifyConnectionState,
+    client_id_input: &mut String,
+    visualizer: &VisualizerState,
+    actions: &mut DeckActions,
+) {
+    if layout.show_visualizer {
+        let vis_label = match status {
+            PlaybackStatus::Playing => "LIVE 20-BAND",
+            PlaybackStatus::Paused => "PAUSED",
+            PlaybackStatus::Stopped => "IDLE",
+        };
+        visualizer::render(ui, visualizer, vis_label);
+        ui.add_space(4.0);
+    }
 
-    for (visible, title, subtitle) in modules {
-        if !visible {
-            continue;
-        }
-        let width = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 38.0), Sense::hover());
-        if ui.is_rect_visible(rect) {
-            let painter = ui.painter();
-            theme::paint_beveled_rect(painter, rect, LCD_BG, true);
-            painter.text(
-                Pos2::new(rect.left() + 10.0, rect.top() + 12.0),
-                Align2::LEFT_CENTER,
-                title,
-                FontId::monospace(9.5),
-                ACCENT_AMBER,
-            );
-            painter.text(
-                Pos2::new(rect.left() + 10.0, rect.top() + 26.0),
-                Align2::LEFT_CENTER,
-                subtitle,
-                FontId::monospace(9.5),
-                TEXT_MUTED,
-            );
-            painter.rect_stroke(
-                rect,
-                CornerRadius::same(2),
-                Stroke::new(1.0_f32, CHASSIS_BG),
-                StrokeKind::Inside,
-            );
-        }
+    if layout.show_settings {
+        actions.settings_actions =
+            settings::render(ui, settings, layout, spotify_state, client_id_input);
+        ui.add_space(4.0);
+    }
+
+    render_phase4_placeholder(
+        ui,
+        layout.show_library,
+        "LIBRARY",
+        "Phase 4 — Playlists, Daily Mixes, Radio, and Local tabs",
+    );
+    render_phase4_placeholder(
+        ui,
+        layout.show_art,
+        "ALBUM ART",
+        "Phase 4 — High-res LRU cover cache & optional Canvas feed",
+    );
+}
+
+pub fn render_phase4_placeholder(ui: &mut Ui, visible: bool, title: &str, subtitle: &str) {
+    if !visible {
+        return;
+    }
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 40.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        theme::paint_beveled_rect(painter, rect, LCD_BG, true);
+        painter.text(
+            Pos2::new(rect.left() + 10.0, rect.top() + 12.0),
+            Align2::LEFT_CENTER,
+            title,
+            FontId::monospace(9.5),
+            ACCENT_AMBER,
+        );
+        painter.text(
+            Pos2::new(rect.left() + 10.0, rect.top() + 26.0),
+            Align2::LEFT_CENTER,
+            subtitle,
+            FontId::monospace(9.5),
+            TEXT_MUTED,
+        );
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(2),
+            Stroke::new(1.0_f32, CHASSIS_BG),
+            StrokeKind::Inside,
+        );
     }
 }
+
+use egui::RichText;
