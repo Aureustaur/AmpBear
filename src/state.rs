@@ -447,6 +447,10 @@ pub enum PlayerCommand {
     },
     PlaySpotifyTrack {
         track_id: String,
+        context_playlist_id: Option<String>,
+    },
+    PlaySpotifyPlaylist {
+        playlist_id: String,
     },
     SetTrackLiked {
         track_id: String,

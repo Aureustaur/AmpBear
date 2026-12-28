@@ -414,8 +414,14 @@ impl AmpBearApp {
             TrackSource::Spotify(id) => {
                 self.active_backend = ActiveBackend::Spotify;
                 self.local_spectrum = None;
+                let context_playlist_id = if self.library.active_tab == LibraryTab::Playlists {
+                    self.library.selected_playlist_id.clone()
+                } else {
+                    None
+                };
                 self.worker.send(PlayerCommand::PlaySpotifyTrack {
                     track_id: id.clone(),
+                    context_playlist_id,
                 });
             }
             TrackSource::Local(path) => {
@@ -752,6 +758,12 @@ impl AmpBearApp {
             self.library.playlist_tracks.clear();
             self.worker
                 .send(PlayerCommand::LoadPlaylistTracks { playlist_id });
+        }
+        if let Some(playlist_id) = la.play_playlist {
+            self.active_backend = ActiveBackend::Spotify;
+            self.local_spectrum = None;
+            self.worker
+                .send(PlayerCommand::PlaySpotifyPlaylist { playlist_id });
         }
         if let Some(track) = la.play_track {
             self.play_track(track);

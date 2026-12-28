@@ -3,10 +3,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rspotify::model::{
-    AdditionalType, ArtistId, FullTrack, PlayableId, PlayableItem, PlaylistId, RepeatState, TrackId,
+    AdditionalType, FullTrack, LibraryId, PlayableId, PlayableItem, PlaylistId, RepeatState,
+    TrackId,
 };
 use rspotify::prelude::*;
 use rspotify::{AuthCodePkceSpotify, Config, Credentials, OAuth};
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use url::Url;
@@ -99,6 +101,177 @@ pub fn parse_oauth_callback_request(
     }
 }
 
+/// Parses Spotify's `/v1/me/playlists` JSON payload safely across 2025/2026 schema shifts.
+pub fn parse_playlists_json(val: &Value) -> Vec<PlaylistSummary> {
+    let Some(items) = val.get("items").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+
+    items
+        .iter()
+        .filter_map(|pl| {
+            if pl.is_null() {
+                return None;
+            }
+            let id = pl.get("id").and_then(Value::as_str)?.to_string();
+            let name = pl
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("Untitled Playlist")
+                .to_string();
+            let owner = pl
+                .get("owner")
+                .and_then(|o| {
+                    o.get("display_name")
+                        .and_then(Value::as_str)
+                        .or_else(|| o.get("id").and_then(Value::as_str))
+                })
+                .unwrap_or("Spotify")
+                .to_string();
+            // Spotify 2026 returns `items.total`; older responses returned `tracks.total`.
+            let track_count = pl
+                .get("items")
+                .and_then(|x| x.get("total"))
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    pl.get("tracks")
+                        .and_then(|x| x.get("total"))
+                        .and_then(Value::as_u64)
+                })
+                .unwrap_or(0) as u32;
+            let image_url = pl
+                .get("images")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|img| img.get("url"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let external_url = pl
+                .get("external_urls")
+                .and_then(|e| e.get("spotify"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+
+            Some(PlaylistSummary {
+                id,
+                name,
+                owner,
+                track_count,
+                image_url,
+                external_url,
+            })
+        })
+        .collect()
+}
+
+/// Parses a single Spotify track JSON object into [`TrackMetadata`].
+pub fn parse_track_object(obj: &Value) -> Option<TrackMetadata> {
+    if obj.is_null() {
+        return None;
+    }
+    let title = obj.get("name").and_then(Value::as_str)?.to_string();
+    let id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or(title.as_str())
+        .to_string();
+
+    let (artist, artist_id) = match obj.get("artists").and_then(Value::as_array) {
+        Some(arr) if !arr.is_empty() => {
+            let names = arr
+                .iter()
+                .filter_map(|a| a.get("name").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let first_id = arr
+                .first()
+                .and_then(|a| a.get("id"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            (names, first_id)
+        }
+        _ => ("Unknown Artist".to_string(), None),
+    };
+
+    let album = obj
+        .get("album")
+        .and_then(|a| a.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let art_key = obj
+        .get("album")
+        .and_then(|a| a.get("images"))
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|img| img.get("url"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let external_url = obj
+        .get("external_urls")
+        .and_then(|e| e.get("spotify"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let duration_ms = obj.get("duration_ms").and_then(Value::as_u64).unwrap_or(0);
+
+    Some(TrackMetadata {
+        title,
+        artist,
+        album,
+        duration_ms,
+        bitrate_kbps: 320,
+        sample_rate_hz: 44_100,
+        channels: 2,
+        source: TrackSource::Spotify(id),
+        art_key,
+        external_url,
+        artist_id,
+    })
+}
+
+/// Parses Spotify playlist items accepting both `item` (2026) and `track` (legacy) keys.
+pub fn parse_playlist_items_json(val: &Value) -> Vec<TrackMetadata> {
+    let Some(items) = val.get("items").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+
+    items
+        .iter()
+        .filter_map(|entry| {
+            if entry.is_null() {
+                return None;
+            }
+            let obj = entry
+                .get("item")
+                .filter(|v| !v.is_null())
+                .or_else(|| entry.get("track").filter(|v| !v.is_null()))?;
+            parse_track_object(obj)
+        })
+        .collect()
+}
+
+fn parse_tracks_page_json(val: &Value) -> Vec<TrackMetadata> {
+    let Some(items) = val.get("items").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|entry| {
+            if entry.is_null() {
+                return None;
+            }
+            // `/me/tracks` & `/me/player/recently-played` wrap inside `track`, while `/me/top/tracks` is flat.
+            if let Some(inner) = entry.get("track").filter(|v| v.is_object()) {
+                parse_track_object(inner)
+            } else if let Some(inner) = entry.get("item").filter(|v| v.is_object()) {
+                parse_track_object(inner)
+            } else {
+                parse_track_object(entry)
+            }
+        })
+        .collect()
+}
+
 fn build_client(client_id: &str, cache_path: PathBuf) -> AuthCodePkceSpotify {
     let creds = Credentials::new_pkce(client_id.trim());
     let oauth = OAuth {
@@ -132,6 +305,160 @@ pub fn clear_token_cache(cache_path: &Path) -> Result<(), std::io::Error> {
         std::fs::remove_file(cache_path)?;
     }
     Ok(())
+}
+
+async fn bearer_token(spotify: &AuthCodePkceSpotify) -> Result<String, String> {
+    let token_lock = spotify.get_token();
+    let needs_refresh = {
+        let guard = token_lock
+            .lock()
+            .await
+            .map_err(|_| "Spotify token mutex poisoned".to_string())?;
+        match guard.as_ref() {
+            Some(tok) => tok.is_expired(),
+            None => return Err("Spotify is not authenticated".to_string()),
+        }
+    };
+
+    if needs_refresh {
+        spotify
+            .refresh_token()
+            .await
+            .map_err(|e| format!("Failed refreshing Spotify token: {e}"))?;
+    }
+
+    let guard = token_lock
+        .lock()
+        .await
+        .map_err(|_| "Spotify token mutex poisoned".to_string())?;
+    guard
+        .as_ref()
+        .map(|t| t.access_token.clone())
+        .ok_or_else(|| "Spotify access token missing".to_string())
+}
+
+async fn extract_api_error(status: reqwest::StatusCode, body: &str) -> String {
+    if let Ok(json) = serde_json::from_str::<Value>(body)
+        && let Some(msg) = json
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+    {
+        return format_spotify_error(&format!("HTTP {} — {msg}", status.as_u16()));
+    }
+    format_spotify_error(&format!("HTTP {} — {body}", status.as_u16()))
+}
+
+async fn spotify_get_json(
+    http: &reqwest::Client,
+    spotify: &AuthCodePkceSpotify,
+    url: &str,
+) -> Result<(reqwest::StatusCode, Value), String> {
+    let mut token = bearer_token(spotify).await?;
+    for attempt in 0..2 {
+        let resp = http
+            .get(url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| format!("Spotify request failed: {e}"))?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
+            spotify
+                .refresh_token()
+                .await
+                .map_err(|e| format!("Failed refreshing Spotify token: {e}"))?;
+            token = bearer_token(spotify).await?;
+            continue;
+        }
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| format!("Spotify response read failed: {e}"))?;
+        if status.is_success() {
+            let parsed = serde_json::from_str(&body)
+                .map_err(|e| format!("Invalid JSON from Spotify ({url}): {e}"))?;
+            return Ok((status, parsed));
+        }
+        return Err(extract_api_error(status, &body).await);
+    }
+    Err("Spotify authentication failed — reconnect in CONFIG → SPOTIFY".to_string())
+}
+
+async fn spotify_put_json(
+    http: &reqwest::Client,
+    spotify: &AuthCodePkceSpotify,
+    url: &str,
+    body: &Value,
+) -> Result<(), String> {
+    let mut token = bearer_token(spotify).await?;
+    for attempt in 0..2 {
+        let resp = http
+            .put(url)
+            .bearer_auth(&token)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| format!("Spotify playback request failed: {e}"))?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
+            spotify
+                .refresh_token()
+                .await
+                .map_err(|e| format!("Failed refreshing Spotify token: {e}"))?;
+            token = bearer_token(spotify).await?;
+            continue;
+        }
+        if status.is_success() {
+            return Ok(());
+        }
+        let text = resp.text().await.unwrap_or_default();
+        return Err(extract_api_error(status, &text).await);
+    }
+    Err("Spotify authentication failed — reconnect in CONFIG → SPOTIFY".to_string())
+}
+
+async fn pick_fallback_device(
+    http: &reqwest::Client,
+    spotify: &AuthCodePkceSpotify,
+) -> Option<String> {
+    let (_, val) = spotify_get_json(
+        http,
+        spotify,
+        "https://api.spotify.com/v1/me/player/devices",
+    )
+    .await
+    .ok()?;
+    let devices = val.get("devices").and_then(Value::as_array)?;
+
+    // Prefer active non-restricted device, then Computer, then first non-restricted device.
+    devices
+        .iter()
+        .find(|d| {
+            d.get("is_active").and_then(Value::as_bool).unwrap_or(false)
+                && !d
+                    .get("is_restricted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+        })
+        .or_else(|| {
+            devices.iter().find(|d| {
+                d.get("type").and_then(Value::as_str) == Some("Computer")
+                    && !d
+                        .get("is_restricted")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+            })
+        })
+        .or_else(|| {
+            devices.iter().find(|d| {
+                !d.get("is_restricted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            })
+        })
+        .and_then(|d| d.get("id").and_then(Value::as_str))
+        .map(ToOwned::to_owned)
 }
 
 /// Attempts to restore a previously cached PKCE token and refresh it silently if expired.
@@ -183,7 +510,7 @@ where
 {
     let trimmed_id = client_id.trim();
     if trimmed_id.is_empty() {
-        return Err("Enter your Spotify Client ID in Settings (CFG) first".to_string());
+        return Err("Enter your Spotify Client ID in CONFIG → SPOTIFY first".to_string());
     }
 
     if let Some(parent) = cache_path.parent()
@@ -261,6 +588,7 @@ where
     Ok((spotify, user_name))
 }
 
+#[allow(dead_code)]
 fn full_track_to_metadata(track: FullTrack) -> TrackMetadata {
     let artists = track
         .artists
@@ -316,7 +644,7 @@ pub async fn poll_playback(
         PlayableItem::Episode(ep) => TrackMetadata {
             title: ep.name,
             artist: ep.show.name,
-            album: ep.show.publisher,
+            album: "Podcast".to_string(),
             duration_ms: ep.duration.num_milliseconds().max(0) as u64,
             bitrate_kbps: 320,
             sample_rate_hz: 44_100,
@@ -326,6 +654,7 @@ pub async fn poll_playback(
             external_url: ep.external_urls.get("spotify").cloned(),
             artist_id: None,
         },
+        _ => return Ok(None),
     };
 
     let status = if ctx.is_playing {
@@ -363,118 +692,155 @@ pub async fn poll_playback(
 }
 
 pub async fn fetch_user_playlists(
+    http: &reqwest::Client,
     spotify: &AuthCodePkceSpotify,
 ) -> Result<Vec<PlaylistSummary>, String> {
-    let page = spotify
-        .current_user_playlists_manual(Some(50), None)
-        .await
-        .map_err(|e| format_spotify_error(&e.to_string()))?;
-
-    Ok(page
-        .items
-        .into_iter()
-        .map(|pl| PlaylistSummary {
-            id: pl.id.id().to_string(),
-            name: pl.name,
-            owner: pl
-                .owner
-                .display_name
-                .unwrap_or_else(|| pl.owner.id.to_string()),
-            track_count: pl.tracks.total,
-            image_url: pl.images.first().map(|img| img.url.clone()),
-            external_url: pl.external_urls.get("spotify").cloned(),
-        })
-        .collect())
+    let (_, val) = spotify_get_json(
+        http,
+        spotify,
+        "https://api.spotify.com/v1/me/playlists?limit=50",
+    )
+    .await?;
+    Ok(parse_playlists_json(&val))
 }
 
 pub async fn fetch_playlist_tracks(
+    http: &reqwest::Client,
     spotify: &AuthCodePkceSpotify,
     playlist_id: &str,
 ) -> Result<Vec<TrackMetadata>, String> {
-    let pid =
-        PlaylistId::from_id_or_uri(playlist_id).map_err(|e| format!("Invalid playlist ID: {e}"))?;
-    let page = spotify
-        .playlist_items_manual(pid, None, None, Some(100), None)
-        .await
-        .map_err(|e| format_spotify_error(&e.to_string()))?;
-
-    Ok(page
-        .items
-        .into_iter()
-        .filter_map(|item| match item.track {
-            Some(PlayableItem::Track(t)) => Some(full_track_to_metadata(t)),
-            _ => None,
-        })
-        .collect())
+    let items_url = format!("https://api.spotify.com/v1/playlists/{playlist_id}/items?limit=100");
+    match spotify_get_json(http, spotify, &items_url).await {
+        Ok((_, val)) => Ok(parse_playlist_items_json(&val)),
+        Err(err) if err.contains("404") || err.contains("Not found") => {
+            let legacy_url =
+                format!("https://api.spotify.com/v1/playlists/{playlist_id}/tracks?limit=100");
+            let (_, val) = spotify_get_json(http, spotify, &legacy_url).await?;
+            Ok(parse_playlist_items_json(&val))
+        }
+        Err(err) => Err(err),
+    }
 }
 
-/// Builds a Daily Mix-style feed from the user's top and recently saved tracks.
+/// Builds a Daily Mix-style feed from top, saved, and recently played tracks.
 pub async fn fetch_daily_mixes(
+    http: &reqwest::Client,
     spotify: &AuthCodePkceSpotify,
 ) -> Result<Vec<TrackMetadata>, String> {
     let mut seen = HashSet::new();
     let mut tracks = Vec::new();
+    let mut any_ok = false;
+    let mut last_err = None;
 
-    if let Ok(top) = spotify
-        .current_user_top_tracks_manual(None, Some(25), None)
-        .await
-    {
-        for t in top.items {
-            let meta = full_track_to_metadata(t);
-            if let TrackSource::Spotify(ref id) = meta.source
-                && seen.insert(id.clone())
-            {
-                tracks.push(meta);
+    for url in [
+        "https://api.spotify.com/v1/me/top/tracks?limit=25",
+        "https://api.spotify.com/v1/me/tracks?limit=25",
+        "https://api.spotify.com/v1/me/player/recently-played?limit=25",
+    ] {
+        match spotify_get_json(http, spotify, url).await {
+            Ok((_, val)) => {
+                any_ok = true;
+                for meta in parse_tracks_page_json(&val) {
+                    if let TrackSource::Spotify(ref id) = meta.source
+                        && seen.insert(id.clone())
+                    {
+                        tracks.push(meta);
+                    }
+                }
             }
+            Err(e) => last_err = Some(e),
         }
     }
 
-    if let Ok(saved) = spotify
-        .current_user_saved_tracks_manual(None, Some(25), None)
-        .await
-    {
-        for s in saved.items {
-            let meta = full_track_to_metadata(s.track);
-            if let TrackSource::Spotify(ref id) = meta.source
-                && seen.insert(id.clone())
-            {
-                tracks.push(meta);
-            }
-        }
+    if !any_ok && let Some(err) = last_err {
+        return Err(err);
     }
 
     Ok(tracks)
 }
 
-/// Builds a track/artist radio queue using the artist's top tracks or user top tracks.
+/// Builds a track/artist radio queue using the artist's top tracks or user top/recent tracks.
 pub async fn fetch_radio_tracks(
+    http: &reqwest::Client,
     spotify: &AuthCodePkceSpotify,
     artist_id: Option<&str>,
 ) -> Result<Vec<TrackMetadata>, String> {
-    if let Some(raw_aid) = artist_id
-        && let Ok(aid) = ArtistId::from_id_or_uri(raw_aid)
-        && let Ok(top) = spotify.artist_top_tracks(aid, None).await
-    {
-        return Ok(top.into_iter().map(full_track_to_metadata).collect());
+    if let Some(raw_aid) = artist_id {
+        let url = format!("https://api.spotify.com/v1/artists/{raw_aid}/top-tracks");
+        if let Ok((_, val)) = spotify_get_json(http, spotify, &url).await
+            && let Some(arr) = val.get("tracks").and_then(Value::as_array)
+        {
+            let tracks: Vec<TrackMetadata> = arr.iter().filter_map(parse_track_object).collect();
+            if !tracks.is_empty() {
+                return Ok(tracks);
+            }
+        }
     }
 
-    let fallback = spotify
-        .current_user_top_tracks_manual(None, Some(25), None)
-        .await
-        .map_err(|e| format_spotify_error(&e.to_string()))?;
-    Ok(fallback
-        .items
-        .into_iter()
-        .map(full_track_to_metadata)
-        .collect())
+    fetch_daily_mixes(http, spotify).await
 }
 
-pub async fn play_track(spotify: &AuthCodePkceSpotify, track_id: &str) -> Result<(), String> {
-    let tid = TrackId::from_id_or_uri(track_id).map_err(|e| format!("Invalid track ID: {e}"))?;
-    spotify
-        .start_uris_playback([PlayableId::Track(tid)], None, None, None)
-        .await
-        .map_err(|e| format_spotify_error(&e.to_string()))
+pub async fn play_track(
+    http: &reqwest::Client,
+    spotify: &AuthCodePkceSpotify,
+    track_id: &str,
+    context_playlist_id: Option<&str>,
+) -> Result<(), String> {
+    let body = if let Some(pid) = context_playlist_id {
+        json!({
+            "context_uri": format!("spotify:playlist:{pid}"),
+            "offset": { "uri": format!("spotify:track:{track_id}") }
+        })
+    } else {
+        json!({ "uris": [format!("spotify:track:{track_id}")] })
+    };
+
+    match spotify_put_json(
+        http,
+        spotify,
+        "https://api.spotify.com/v1/me/player/play",
+        &body,
+    )
+    .await
+    {
+        Ok(()) => Ok(()),
+        Err(err) if err.contains("No active Spotify Connect device") => {
+            if let Some(dev_id) = pick_fallback_device(http, spotify).await {
+                let url = format!("https://api.spotify.com/v1/me/player/play?device_id={dev_id}");
+                spotify_put_json(http, spotify, &url, &body).await
+            } else {
+                Err(err)
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+pub async fn play_playlist(
+    http: &reqwest::Client,
+    spotify: &AuthCodePkceSpotify,
+    playlist_id: &str,
+) -> Result<(), String> {
+    let body = json!({ "context_uri": format!("spotify:playlist:{playlist_id}") });
+    match spotify_put_json(
+        http,
+        spotify,
+        "https://api.spotify.com/v1/me/player/play",
+        &body,
+    )
+    .await
+    {
+        Ok(()) => Ok(()),
+        Err(err) if err.contains("No active Spotify Connect device") => {
+            if let Some(dev_id) = pick_fallback_device(http, spotify).await {
+                let url = format!("https://api.spotify.com/v1/me/player/play?device_id={dev_id}");
+                spotify_put_json(http, spotify, &url, &body).await
+            } else {
+                Err(err)
+            }
+        }
+        Err(err) => Err(err),
+    }
 }
 
 pub async fn set_track_liked(
@@ -483,14 +849,15 @@ pub async fn set_track_liked(
     liked: bool,
 ) -> Result<(), String> {
     let tid = TrackId::from_id_or_uri(track_id).map_err(|e| format!("Invalid track ID: {e}"))?;
+    let lid = LibraryId::Track(tid);
     if liked {
         spotify
-            .current_user_saved_tracks_add([tid])
+            .library_add([lid])
             .await
             .map_err(|e| format_spotify_error(&e.to_string()))
     } else {
         spotify
-            .current_user_saved_tracks_delete([tid])
+            .library_remove([lid])
             .await
             .map_err(|e| format_spotify_error(&e.to_string()))
     }
@@ -526,11 +893,22 @@ pub async fn fetch_image_bytes(http: &reqwest::Client, url: &str) -> Result<Vec<
         .map_err(|e| format!("Cover body read failed: {e}"))
 }
 
-pub async fn play(spotify: &AuthCodePkceSpotify) -> Result<(), String> {
-    spotify
-        .resume_playback(None, None)
-        .await
-        .map_err(|e| format_spotify_error(&e.to_string()))
+pub async fn play(http: &reqwest::Client, spotify: &AuthCodePkceSpotify) -> Result<(), String> {
+    match spotify.resume_playback(None, None).await {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let formatted = format_spotify_error(&err.to_string());
+            if formatted.contains("No active Spotify Connect device")
+                && let Some(dev_id) = pick_fallback_device(http, spotify).await
+            {
+                return spotify
+                    .resume_playback(Some(&dev_id), None)
+                    .await
+                    .map_err(|e| format_spotify_error(&e.to_string()));
+            }
+            Err(formatted)
+        }
+    }
 }
 
 pub async fn pause(spotify: &AuthCodePkceSpotify) -> Result<(), String> {
@@ -596,11 +974,14 @@ pub async fn set_repeat(spotify: &AuthCodePkceSpotify, repeat: RepeatMode) -> Re
 }
 
 fn format_spotify_error(raw: &str) -> String {
-    if raw.contains("NO_ACTIVE_DEVICE") || raw.contains("404") {
+    if raw.contains("Insufficient client scope") {
+        "Spotify permissions need updating — click DISCONNECT then CONNECT SPOTIFY in CONFIG"
+            .to_string()
+    } else if raw.contains("NO_ACTIVE_DEVICE") || raw.contains("No active device") {
         "No active Spotify Connect device — open Spotify on any device to control playback"
             .to_string()
     } else if raw.contains("PREMIUM_REQUIRED") || raw.contains("403") {
-        "Spotify Premium is required for remote playback control".to_string()
+        "Spotify Premium or updated app permissions required (check CONFIG → SPOTIFY)".to_string()
     } else {
         format!("Spotify API error: {raw}")
     }
@@ -640,5 +1021,72 @@ mod tests {
         let wrong_path =
             parse_oauth_callback_request("GET /other?code=AUTH123 HTTP/1.1", None).unwrap_err();
         assert!(wrong_path.contains("Unexpected callback path"));
+    }
+
+    #[test]
+    fn parses_2026_playlists_with_items_total_and_null_entries() {
+        let payload = json!({
+            "items": [
+                null,
+                {
+                    "id": "pl_2026",
+                    "name": "Late Night Synth",
+                    "owner": { "display_name": "Aureus" },
+                    "items": { "total": 42 },
+                    "images": null,
+                    "external_urls": { "spotify": "https://open.spotify.com/playlist/pl_2026" }
+                },
+                {
+                    "id": "pl_legacy",
+                    "name": "Classic Mix",
+                    "owner": { "id": "user1" },
+                    "tracks": { "total": 12 },
+                    "images": [{ "url": "https://i.scdn.co/image/abc" }]
+                }
+            ]
+        });
+
+        let parsed = parse_playlists_json(&payload);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].id, "pl_2026");
+        assert_eq!(parsed[0].track_count, 42);
+        assert_eq!(parsed[0].image_url, None);
+        assert_eq!(parsed[1].id, "pl_legacy");
+        assert_eq!(parsed[1].track_count, 12);
+        assert_eq!(parsed[1].owner, "user1");
+    }
+
+    #[test]
+    fn parses_playlist_items_with_both_item_and_track_keys() {
+        let payload = json!({
+            "items": [
+                null,
+                {
+                    "item": {
+                        "id": "tr_1",
+                        "name": "Modern Track",
+                        "duration_ms": 180000,
+                        "artists": [{ "id": "ar_1", "name": "Bear" }],
+                        "album": { "name": "Deck", "images": [] }
+                    }
+                },
+                {
+                    "track": {
+                        "id": "tr_2",
+                        "name": "Legacy Track",
+                        "duration_ms": 210000,
+                        "artists": [{ "id": "ar_2", "name": "Llama" }],
+                        "album": { "name": "Intro", "images": [{ "url": "https://img/2" }] }
+                    }
+                }
+            ]
+        });
+
+        let tracks = parse_playlist_items_json(&payload);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].title, "Modern Track");
+        assert_eq!(tracks[0].artist, "Bear");
+        assert_eq!(tracks[1].title, "Legacy Track");
+        assert_eq!(tracks[1].art_key.as_deref(), Some("https://img/2"));
     }
 }

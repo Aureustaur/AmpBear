@@ -18,6 +18,7 @@ pub struct LibraryActions {
     pub browse_local_file: bool,
     pub connect_spotify: bool,
     pub select_playlist: Option<String>,
+    pub play_playlist: Option<String>,
     pub play_track: Option<TrackMetadata>,
     pub toggle_like: Option<(String, bool)>,
     pub add_to_playlist: Option<(String, String)>,
@@ -198,6 +199,9 @@ pub fn render(
                             if theme::draw_lcd_pill(ui, "< BACK", true).clicked() {
                                 library.selected_playlist_id = None;
                             }
+                            if theme::draw_primary_pill(ui, "PLAY ALL").clicked() {
+                                actions.play_playlist = Some(selected_id.clone());
+                            }
                             ui.label(
                                 RichText::new(pl_name)
                                     .monospace()
@@ -212,26 +216,47 @@ pub fn render(
                             library.sort_by,
                             library.sort_ascending,
                         );
-                        render_track_rows(ui, library, &rows, &mut actions);
+                        if rows.is_empty() {
+                            ui.label(
+                                RichText::new("Loading tracks (or playlist is empty)...")
+                                    .monospace()
+                                    .size(9.0)
+                                    .color(TEXT_MUTED),
+                            );
+                        } else {
+                            render_track_rows(ui, library, &rows, &mut actions);
+                        }
                     } else {
                         for pl in &library.playlists {
-                            let resp = ui.add(
-                                egui::Button::new(
-                                    RichText::new(format!(
-                                        "{} ({} tracks) — {}",
-                                        pl.name, pl.track_count, pl.owner
-                                    ))
-                                    .monospace()
-                                    .size(9.5)
-                                    .color(TEXT_PRIMARY),
-                                )
-                                .fill(DARK_BEVEL)
-                                .min_size(Vec2::new(ui.available_width(), 20.0)),
-                            );
-                            if resp.clicked() {
-                                library.selected_playlist_id = Some(pl.id.clone());
-                                actions.select_playlist = Some(pl.id.clone());
-                            }
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if theme::draw_primary_pill(ui, "▶")
+                                    .on_hover_text("Play playlist")
+                                    .clicked()
+                                {
+                                    actions.play_playlist = Some(pl.id.clone());
+                                }
+                                let resp = ui.add(
+                                    egui::Button::new(
+                                        RichText::new(format!(
+                                            "{} ({} tracks) — {}",
+                                            pl.name, pl.track_count, pl.owner
+                                        ))
+                                        .monospace()
+                                        .size(9.5)
+                                        .color(TEXT_PRIMARY),
+                                    )
+                                    .fill(DARK_BEVEL)
+                                    .min_size(Vec2::new(
+                                        (ui.available_width() - 4.0).max(80.0),
+                                        20.0,
+                                    )),
+                                );
+                                if resp.clicked() {
+                                    library.selected_playlist_id = Some(pl.id.clone());
+                                    actions.select_playlist = Some(pl.id.clone());
+                                }
+                            });
                         }
                     }
                 }

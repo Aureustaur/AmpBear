@@ -129,16 +129,29 @@ async fn poll_and_emit(
 }
 
 async fn refresh_spotify_library(
+    http: &reqwest::Client,
     spotify_client: &AuthCodePkceSpotify,
     evt_tx: &Sender<PlayerEvent>,
     egui_ctx: &egui::Context,
 ) {
-    let playlists = spotify::fetch_user_playlists(spotify_client)
-        .await
-        .unwrap_or_default();
-    let daily_mixes = spotify::fetch_daily_mixes(spotify_client)
-        .await
-        .unwrap_or_default();
+    let mut emitted_error = false;
+    let playlists = match spotify::fetch_user_playlists(http, spotify_client).await {
+        Ok(list) => list,
+        Err(err) => {
+            emitted_error = true;
+            emit(evt_tx, egui_ctx, PlayerEvent::Error(err));
+            Vec::new()
+        }
+    };
+    let daily_mixes = match spotify::fetch_daily_mixes(http, spotify_client).await {
+        Ok(list) => list,
+        Err(err) => {
+            if !emitted_error {
+                emit(evt_tx, egui_ctx, PlayerEvent::Error(err));
+            }
+            Vec::new()
+        }
+    };
     emit(
         evt_tx,
         egui_ctx,
@@ -200,7 +213,7 @@ async fn worker_loop(
                                     ),
                                 );
                                 poll_and_emit(&client, &user_name, &mut last_device, &evt_tx, &egui_ctx).await;
-                                refresh_spotify_library(&client, &evt_tx, &egui_ctx).await;
+                                refresh_spotify_library(&http, &client, &evt_tx, &egui_ctx).await;
                                 spotify_client = Some(client);
                             }
                             Ok(None) => {}
@@ -250,7 +263,7 @@ async fn worker_loop(
                                     PlayerEvent::Notice(format!("Connected to Spotify as {user_name}")),
                                 );
                                 poll_and_emit(&client, &user_name, &mut last_device, &evt_tx, &egui_ctx).await;
-                                refresh_spotify_library(&client, &evt_tx, &egui_ctx).await;
+                                refresh_spotify_library(&http, &client, &evt_tx, &egui_ctx).await;
                                 spotify_client = Some(client);
                             }
                             Err(err) => {
@@ -293,12 +306,12 @@ async fn worker_loop(
                     }
                     PlayerCommand::RefreshSpotifyLibrary => {
                         if let Some(ref client) = spotify_client {
-                            refresh_spotify_library(client, &evt_tx, &egui_ctx).await;
+                            refresh_spotify_library(&http, client, &evt_tx, &egui_ctx).await;
                         }
                     }
                     PlayerCommand::LoadPlaylistTracks { playlist_id } => {
                         if let Some(ref client) = spotify_client {
-                            match spotify::fetch_playlist_tracks(client, &playlist_id).await {
+                            match spotify::fetch_playlist_tracks(&http, client, &playlist_id).await {
                                 Ok(tracks) => emit(
                                     &evt_tx,
                                     &egui_ctx,
@@ -308,12 +321,36 @@ async fn worker_loop(
                             }
                         }
                     }
-                    PlayerCommand::PlaySpotifyTrack { track_id } => {
+                    PlayerCommand::PlaySpotifyTrack {
+                        track_id,
+                        context_playlist_id,
+                    } => {
                         if let Some(ref client) = spotify_client {
                             local_engine.stop();
                             current_local_track = None;
                             active_backend = ActiveBackend::Spotify;
-                            match spotify::play_track(client, &track_id).await {
+                            match spotify::play_track(
+                                &http,
+                                client,
+                                &track_id,
+                                context_playlist_id.as_deref(),
+                            )
+                            .await
+                            {
+                                Ok(()) => {
+                                    tokio::time::sleep(POST_COMMAND_POLL_DELAY).await;
+                                    poll_and_emit(client, &user_name, &mut last_device, &evt_tx, &egui_ctx).await;
+                                }
+                                Err(err) => emit(&evt_tx, &egui_ctx, PlayerEvent::Error(err)),
+                            }
+                        }
+                    }
+                    PlayerCommand::PlaySpotifyPlaylist { playlist_id } => {
+                        if let Some(ref client) = spotify_client {
+                            local_engine.stop();
+                            current_local_track = None;
+                            active_backend = ActiveBackend::Spotify;
+                            match spotify::play_playlist(&http, client, &playlist_id).await {
                                 Ok(()) => {
                                     tokio::time::sleep(POST_COMMAND_POLL_DELAY).await;
                                     poll_and_emit(client, &user_name, &mut last_device, &evt_tx, &egui_ctx).await;
@@ -348,7 +385,7 @@ async fn worker_loop(
                     }
                     PlayerCommand::StartRadio { artist_id, seed_label } => {
                         if let Some(ref client) = spotify_client {
-                            match spotify::fetch_radio_tracks(client, artist_id.as_deref()).await {
+                            match spotify::fetch_radio_tracks(&http, client, artist_id.as_deref()).await {
                                 Ok(tracks) => emit(
                                     &evt_tx,
                                     &egui_ctx,
@@ -527,7 +564,7 @@ async fn worker_loop(
                             continue;
                         };
                         let result = match cmd {
-                            PlayerCommand::Play => spotify::play(client).await,
+                            PlayerCommand::Play => spotify::play(&http, client).await,
                             PlayerCommand::Pause => spotify::pause(client).await,
                             PlayerCommand::Stop => spotify::stop(client).await,
                             PlayerCommand::NextTrack => spotify::next_track(client).await,
