@@ -13,7 +13,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use url::Url;
 
-use crate::state::{PlaybackStatus, PlaylistSummary, RepeatMode, TrackMetadata, TrackSource};
+use crate::state::{
+    PlaybackStatus, PlaylistSummary, RepeatMode, SpotifyDevice, TrackMetadata, TrackSource,
+};
 
 /// Loopback OAuth redirect URI required in the Spotify Developer Dashboard.
 pub const REDIRECT_URI: &str = "http://127.0.0.1:8888/callback";
@@ -418,47 +420,77 @@ async fn spotify_put_json(
     Err("Spotify authentication failed — reconnect in CONFIG → SPOTIFY".to_string())
 }
 
-async fn pick_fallback_device(
+fn is_no_active_device_error(raw: &str) -> bool {
+    raw.contains("NO_ACTIVE_DEVICE")
+        || raw.contains("No active device")
+        || raw.contains("status code 404")
+        || raw.contains("HTTP 404")
+        || raw.contains("404 Not Found")
+}
+
+/// Fetches available non-restricted Spotify Connect playback devices.
+pub async fn fetch_devices(
     http: &reqwest::Client,
     spotify: &AuthCodePkceSpotify,
-) -> Option<String> {
+) -> Result<Vec<SpotifyDevice>, String> {
     let (_, val) = spotify_get_json(
         http,
         spotify,
         "https://api.spotify.com/v1/me/player/devices",
     )
-    .await
-    .ok()?;
-    let devices = val.get("devices").and_then(Value::as_array)?;
+    .await?;
+    let Some(devices) = val.get("devices").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
 
-    // Prefer active non-restricted device, then Computer, then first non-restricted device.
+    Ok(devices
+        .iter()
+        .filter_map(|d| {
+            if d.get("is_restricted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                return None;
+            }
+            let id = d.get("id").and_then(Value::as_str)?.to_string();
+            let name = d
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("Spotify Device")
+                .to_string();
+            let device_type = d
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("Device")
+                .to_string();
+            let is_active = d.get("is_active").and_then(Value::as_bool).unwrap_or(false);
+            Some(SpotifyDevice {
+                id,
+                name,
+                device_type,
+                is_active,
+            })
+        })
+        .collect())
+}
+
+async fn resolve_device_id(
+    http: &reqwest::Client,
+    spotify: &AuthCodePkceSpotify,
+    preferred: Option<&str>,
+) -> Option<String> {
+    let devices = fetch_devices(http, spotify).await.ok()?;
+    if let Some(pref) = preferred
+        && devices.iter().any(|d| d.id == pref)
+    {
+        return Some(pref.to_string());
+    }
     devices
         .iter()
-        .find(|d| {
-            d.get("is_active").and_then(Value::as_bool).unwrap_or(false)
-                && !d
-                    .get("is_restricted")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-        })
-        .or_else(|| {
-            devices.iter().find(|d| {
-                d.get("type").and_then(Value::as_str) == Some("Computer")
-                    && !d
-                        .get("is_restricted")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
-            })
-        })
-        .or_else(|| {
-            devices.iter().find(|d| {
-                !d.get("is_restricted")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-            })
-        })
-        .and_then(|d| d.get("id").and_then(Value::as_str))
-        .map(ToOwned::to_owned)
+        .find(|d| d.is_active)
+        .or_else(|| devices.iter().find(|d| d.device_type == "Computer"))
+        .or_else(|| devices.first())
+        .map(|d| d.id.clone())
 }
 
 /// Attempts to restore a previously cached PKCE token and refresh it silently if expired.
@@ -785,6 +817,7 @@ pub async fn play_track(
     spotify: &AuthCodePkceSpotify,
     track_id: &str,
     context_playlist_id: Option<&str>,
+    preferred_device_id: Option<&str>,
 ) -> Result<(), String> {
     let body = if let Some(pid) = context_playlist_id {
         json!({
@@ -795,21 +828,26 @@ pub async fn play_track(
         json!({ "uris": [format!("spotify:track:{track_id}")] })
     };
 
-    match spotify_put_json(
-        http,
-        spotify,
-        "https://api.spotify.com/v1/me/player/play",
-        &body,
-    )
-    .await
-    {
+    let url = if let Some(dev) = preferred_device_id {
+        format!("https://api.spotify.com/v1/me/player/play?device_id={dev}")
+    } else {
+        "https://api.spotify.com/v1/me/player/play".to_string()
+    };
+
+    match spotify_put_json(http, spotify, &url, &body).await {
         Ok(()) => Ok(()),
-        Err(err) if err.contains("No active Spotify Connect device") => {
-            if let Some(dev_id) = pick_fallback_device(http, spotify).await {
-                let url = format!("https://api.spotify.com/v1/me/player/play?device_id={dev_id}");
-                spotify_put_json(http, spotify, &url, &body).await
+        Err(err)
+            if is_no_active_device_error(&err) || err.contains("No Spotify Connect device") =>
+        {
+            if let Some(dev_id) = resolve_device_id(http, spotify, preferred_device_id).await {
+                let retry_url =
+                    format!("https://api.spotify.com/v1/me/player/play?device_id={dev_id}");
+                spotify_put_json(http, spotify, &retry_url, &body).await
             } else {
-                Err(err)
+                Err(
+                    "No Spotify Connect device active — open Spotify on your PC, phone, or web player and try again"
+                        .to_string(),
+                )
             }
         }
         Err(err) => Err(err),
@@ -820,23 +858,29 @@ pub async fn play_playlist(
     http: &reqwest::Client,
     spotify: &AuthCodePkceSpotify,
     playlist_id: &str,
+    preferred_device_id: Option<&str>,
 ) -> Result<(), String> {
     let body = json!({ "context_uri": format!("spotify:playlist:{playlist_id}") });
-    match spotify_put_json(
-        http,
-        spotify,
-        "https://api.spotify.com/v1/me/player/play",
-        &body,
-    )
-    .await
-    {
+    let url = if let Some(dev) = preferred_device_id {
+        format!("https://api.spotify.com/v1/me/player/play?device_id={dev}")
+    } else {
+        "https://api.spotify.com/v1/me/player/play".to_string()
+    };
+
+    match spotify_put_json(http, spotify, &url, &body).await {
         Ok(()) => Ok(()),
-        Err(err) if err.contains("No active Spotify Connect device") => {
-            if let Some(dev_id) = pick_fallback_device(http, spotify).await {
-                let url = format!("https://api.spotify.com/v1/me/player/play?device_id={dev_id}");
-                spotify_put_json(http, spotify, &url, &body).await
+        Err(err)
+            if is_no_active_device_error(&err) || err.contains("No Spotify Connect device") =>
+        {
+            if let Some(dev_id) = resolve_device_id(http, spotify, preferred_device_id).await {
+                let retry_url =
+                    format!("https://api.spotify.com/v1/me/player/play?device_id={dev_id}");
+                spotify_put_json(http, spotify, &retry_url, &body).await
             } else {
-                Err(err)
+                Err(
+                    "No Spotify Connect device active — open Spotify on your PC, phone, or web player and try again"
+                        .to_string(),
+                )
             }
         }
         Err(err) => Err(err),
@@ -893,18 +937,28 @@ pub async fn fetch_image_bytes(http: &reqwest::Client, url: &str) -> Result<Vec<
         .map_err(|e| format!("Cover body read failed: {e}"))
 }
 
-pub async fn play(http: &reqwest::Client, spotify: &AuthCodePkceSpotify) -> Result<(), String> {
-    match spotify.resume_playback(None, None).await {
+pub async fn play(
+    http: &reqwest::Client,
+    spotify: &AuthCodePkceSpotify,
+    preferred_device_id: Option<&str>,
+) -> Result<(), String> {
+    match spotify.resume_playback(preferred_device_id, None).await {
         Ok(()) => Ok(()),
         Err(err) => {
             let formatted = format_spotify_error(&err.to_string());
-            if formatted.contains("No active Spotify Connect device")
-                && let Some(dev_id) = pick_fallback_device(http, spotify).await
+            if is_no_active_device_error(&err.to_string())
+                || formatted.contains("No Spotify Connect device")
             {
-                return spotify
-                    .resume_playback(Some(&dev_id), None)
-                    .await
-                    .map_err(|e| format_spotify_error(&e.to_string()));
+                if let Some(dev_id) = resolve_device_id(http, spotify, preferred_device_id).await {
+                    return spotify
+                        .resume_playback(Some(&dev_id), None)
+                        .await
+                        .map_err(|e| format_spotify_error(&e.to_string()));
+                }
+                return Err(
+                    "No Spotify Connect device active — open Spotify on your PC, phone, or web player and try again"
+                        .to_string(),
+                );
             }
             Err(formatted)
         }
@@ -977,8 +1031,8 @@ fn format_spotify_error(raw: &str) -> String {
     if raw.contains("Insufficient client scope") {
         "Spotify permissions need updating — click DISCONNECT then CONNECT SPOTIFY in CONFIG"
             .to_string()
-    } else if raw.contains("NO_ACTIVE_DEVICE") || raw.contains("No active device") {
-        "No active Spotify Connect device — open Spotify on any device to control playback"
+    } else if is_no_active_device_error(raw) {
+        "No Spotify Connect device active — open Spotify on your PC, phone, or web player and try again"
             .to_string()
     } else if raw.contains("PREMIUM_REQUIRED") || raw.contains("403") {
         "Spotify Premium or updated app permissions required (check CONFIG → SPOTIFY)".to_string()

@@ -4,7 +4,7 @@ use egui::{CornerRadius, RichText, Stroke, Ui, Vec2};
 
 use crate::config::{self, AppSettings, MAX_CROSSFADE_MS};
 use crate::spotify::REDIRECT_URI;
-use crate::state::{ConfigTab, EqState, LayoutState, SpotifyConnectionState};
+use crate::state::{ConfigTab, EqState, LayoutState, SpotifyConnectionState, SpotifyDevice};
 use crate::theme::{
     self, ACCENT_AMBER, CHROME_TOP, DARK_BEVEL, DRAWER_BG, GOLD_RAIL, LCD_GLASS, LCD_PRIMARY,
     STEEL_BOT, STEEL_MID, STEEL_TOP, TEXT_MUTED, TEXT_PRIMARY,
@@ -20,6 +20,8 @@ pub struct SettingsActions {
     pub connect_spotify: bool,
     pub disconnect_spotify: bool,
     pub sync_spotify: bool,
+    pub refresh_spotify_devices: bool,
+    pub spotify_device_changed: bool,
     pub refresh_devices: bool,
     pub audio_device_changed: bool,
     pub browse_local_folder: bool,
@@ -41,6 +43,8 @@ pub fn render(
     settings: &mut AppSettings,
     layout: &mut LayoutState,
     spotify_state: &SpotifyConnectionState,
+    spotify_devices: &[SpotifyDevice],
+    selected_spotify_device: &mut Option<String>,
     client_id_input: &mut String,
     available_devices: &[String],
     new_folder_input: &mut String,
@@ -55,9 +59,15 @@ pub fn render(
 
     outer.show(ui, |ui| {
         match *tab {
-            ConfigTab::Spotify => {
-                render_spotify_tab(ui, settings, spotify_state, client_id_input, &mut actions)
-            }
+            ConfigTab::Spotify => render_spotify_tab(
+                ui,
+                settings,
+                spotify_state,
+                spotify_devices,
+                selected_spotify_device,
+                client_id_input,
+                &mut actions,
+            ),
             ConfigTab::Audio => render_audio_tab(
                 ui,
                 settings,
@@ -249,6 +259,8 @@ fn render_spotify_tab(
     ui: &mut Ui,
     settings: &mut AppSettings,
     spotify_state: &SpotifyConnectionState,
+    spotify_devices: &[SpotifyDevice],
+    selected_spotify_device: &mut Option<String>,
     client_id_input: &mut String,
     actions: &mut SettingsActions,
 ) {
@@ -349,7 +361,62 @@ fn render_spotify_tab(
             });
         }
 
-        ui.add_space(8.0);
+        ui.add_space(6.0);
+        if spotify_state.is_connected() {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("CONNECT DEVICE")
+                        .monospace()
+                        .size(8.5)
+                        .color(CHROME_TOP),
+                );
+                let current_name = selected_spotify_device
+                    .as_deref()
+                    .and_then(|id| spotify_devices.iter().find(|d| d.id == id))
+                    .map(|d| format!("{} ({})", d.name, d.device_type))
+                    .unwrap_or_else(|| "Auto (Active / First Available)".to_string());
+                egui::ComboBox::from_id_salt("ampbear_spotify_device")
+                    .selected_text(RichText::new(current_name).monospace().size(8.5))
+                    .width(230.0)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(
+                                selected_spotify_device.is_none(),
+                                "Auto (Active / First Available)",
+                            )
+                            .clicked()
+                        {
+                            *selected_spotify_device = None;
+                            actions.spotify_device_changed = true;
+                        }
+                        for dev in spotify_devices {
+                            let label = if dev.is_active {
+                                format!("● {} ({})", dev.name, dev.device_type)
+                            } else {
+                                format!("{} ({})", dev.name, dev.device_type)
+                            };
+                            let selected =
+                                selected_spotify_device.as_deref() == Some(dev.id.as_str());
+                            if ui.selectable_label(selected, label).clicked() {
+                                *selected_spotify_device = Some(dev.id.clone());
+                                actions.spotify_device_changed = true;
+                            }
+                        }
+                    });
+                if theme::draw_chrome_capsule(
+                    ui,
+                    "REFRESH",
+                    false,
+                    "Refresh Spotify Connect devices",
+                )
+                .clicked()
+                {
+                    actions.refresh_spotify_devices = true;
+                }
+            });
+            ui.add_space(6.0);
+        }
+
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             if spotify_state.is_connected() {

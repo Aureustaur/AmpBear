@@ -227,36 +227,88 @@ pub fn render(
                             render_track_rows(ui, library, &rows, &mut actions);
                         }
                     } else {
-                        for pl in &library.playlists {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                if theme::draw_primary_pill(ui, "▶")
-                                    .on_hover_text("Play playlist")
-                                    .clicked()
-                                {
-                                    actions.play_playlist = Some(pl.id.clone());
-                                }
-                                let resp = ui.add(
-                                    egui::Button::new(
-                                        RichText::new(format!(
-                                            "{} ({} tracks) — {}",
-                                            pl.name, pl.track_count, pl.owner
-                                        ))
-                                        .monospace()
-                                        .size(9.5)
-                                        .color(TEXT_PRIMARY),
-                                    )
-                                    .fill(DARK_BEVEL)
-                                    .min_size(Vec2::new(
-                                        (ui.available_width() - 4.0).max(80.0),
-                                        20.0,
-                                    )),
+                        for (idx, pl) in library.playlists.iter().enumerate() {
+                            let width = ui.available_width();
+                            let (row_rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::click());
+                            let play_rect = egui::Rect::from_min_size(
+                                row_rect.min + Vec2::new(2.0, 2.0),
+                                Vec2::new(22.0, 16.0),
+                            );
+                            let play_resp = ui.interact(
+                                play_rect,
+                                ui.id().with(("pl_play", &pl.id)),
+                                Sense::click(),
+                            );
+                            if play_resp.clicked() {
+                                actions.play_playlist = Some(pl.id.clone());
+                            } else if resp.clicked() {
+                                library.selected_playlist_id = Some(pl.id.clone());
+                                actions.select_playlist = Some(pl.id.clone());
+                            }
+
+                            if ui.is_rect_visible(row_rect) {
+                                let painter = ui.painter();
+                                let row_bg = if resp.hovered() {
+                                    LCD_PILL_BG
+                                } else if idx % 2 == 0 {
+                                    LCD_BG
+                                } else {
+                                    egui::Color32::from_rgb(0x0A, 0x0F, 0x13)
+                                };
+                                painter.rect_filled(row_rect, CornerRadius::same(1), row_bg);
+
+                                // Compact green play button.
+                                let p_fill = if play_resp.hovered() {
+                                    egui::Color32::from_rgb(0x11, 0x3F, 0x1A)
+                                } else {
+                                    egui::Color32::from_rgb(0x07, 0x1E, 0x0C)
+                                };
+                                painter.rect_filled(play_rect, CornerRadius::same(2), p_fill);
+                                painter.rect_stroke(
+                                    play_rect,
+                                    CornerRadius::same(2),
+                                    Stroke::new(0.9_f32, LCD_PRIMARY.linear_multiply(0.75)),
+                                    StrokeKind::Inside,
                                 );
-                                if resp.clicked() {
-                                    library.selected_playlist_id = Some(pl.id.clone());
-                                    actions.select_playlist = Some(pl.id.clone());
-                                }
-                            });
+                                let c = play_rect.center();
+                                painter.add(egui::Shape::convex_polygon(
+                                    vec![
+                                        c + Vec2::new(-2.5, -3.5),
+                                        c + Vec2::new(3.5, 0.0),
+                                        c + Vec2::new(-2.5, 3.5),
+                                    ],
+                                    LCD_PRIMARY,
+                                    Stroke::NONE,
+                                ));
+
+                                // Left-aligned playlist name + muted owner, right-aligned amber track count.
+                                let count_str = format!("{}", pl.track_count);
+                                let title_clip = painter.with_clip_rect(egui::Rect::from_min_max(
+                                    egui::Pos2::new(play_rect.right() + 6.0, row_rect.top()),
+                                    egui::Pos2::new(row_rect.right() - 42.0, row_rect.bottom()),
+                                ));
+                                let label = format!("{}  —  {}", pl.name, pl.owner);
+                                title_clip.text(
+                                    egui::Pos2::new(play_rect.right() + 6.0, row_rect.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    label,
+                                    egui::FontId::monospace(9.5),
+                                    if resp.hovered() {
+                                        LCD_PRIMARY
+                                    } else {
+                                        TEXT_PRIMARY
+                                    },
+                                );
+                                painter.text(
+                                    egui::Pos2::new(row_rect.right() - 6.0, row_rect.center().y),
+                                    egui::Align2::RIGHT_CENTER,
+                                    count_str,
+                                    egui::FontId::monospace(9.0),
+                                    ACCENT_AMBER,
+                                );
+                            }
+                            play_resp.on_hover_text("Play playlist");
                         }
                     }
                 }

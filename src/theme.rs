@@ -550,6 +550,78 @@ pub fn draw_chrome_capsule(ui: &mut Ui, label: &str, active: bool, tooltip: &str
     response.on_hover_text(tooltip)
 }
 
+/// Draws a glossy Winamp 5.x Modern rounded silver capsule with a crisp vector transport icon.
+pub fn draw_chrome_icon_capsule(
+    ui: &mut Ui,
+    icon: TransportIcon,
+    active: bool,
+    tooltip: &str,
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(34.0, 17.0), Sense::click());
+    let pressed = response.is_pointer_button_down_on();
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let rad = CornerRadius::same(8);
+        let fill_bot = if pressed {
+            CHROME_BOT
+        } else if response.hovered() {
+            CHROME_TOP
+        } else {
+            CHROME_MID
+        };
+        painter.rect_filled(rect, rad, fill_bot);
+        let top_half = Rect::from_min_max(
+            rect.min + Vec2::new(2.0, 1.0),
+            Pos2::new(rect.right() - 2.0, rect.center().y),
+        );
+        painter.rect_filled(
+            top_half,
+            CornerRadius {
+                nw: 6,
+                ne: 6,
+                sw: 0,
+                se: 0,
+            },
+            CHROME_TOP.linear_multiply(0.9),
+        );
+        let border = if active {
+            SEEK_LIME
+        } else if response.hovered() {
+            GOLD_RAIL
+        } else {
+            DARK_BEVEL
+        };
+        painter.rect_stroke(rect, rad, Stroke::new(1.2_f32, border), StrokeKind::Inside);
+
+        let c = rect.center()
+            + if pressed {
+                Vec2::new(0.5, 0.5)
+            } else {
+                Vec2::ZERO
+            };
+        let fg = Color32::from_rgb(0x14, 0x17, 0x20);
+        if matches!(icon, TransportIcon::Eject) {
+            painter.add(Shape::convex_polygon(
+                vec![
+                    c + Vec2::new(0.0, -4.0),
+                    c + Vec2::new(4.5, 0.8),
+                    c + Vec2::new(-4.5, 0.8),
+                ],
+                fg,
+                Stroke::NONE,
+            ));
+            painter.rect_filled(
+                Rect::from_center_size(c + Vec2::new(0.0, 3.0), Vec2::new(9.0, 1.8)),
+                CornerRadius::ZERO,
+                fg,
+            );
+        }
+    }
+
+    response.on_hover_text(tooltip)
+}
+
 /// Draws a recessed Winamp Modern seek/volume/balance groove with glossy silver capsule thumb.
 pub fn draw_winamp_rail_slider(
     ui: &mut Ui,
@@ -830,30 +902,6 @@ pub fn draw_primary_pill(ui: &mut Ui, label: &str) -> Response {
     }
 
     response
-}
-
-/// Draws a micro LCD indicator pill inside the visor glass.
-pub fn draw_spec_badge(ui: &mut Ui, text: &str, color: Color32, bg: Color32) {
-    let width = (text.len() as f32 * 5.6 + 8.0).max(28.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 13.0), Sense::hover());
-
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        painter.rect_filled(rect, CornerRadius::same(2), bg);
-        painter.rect_stroke(
-            rect,
-            CornerRadius::same(2),
-            Stroke::new(1.0_f32, color.linear_multiply(0.55)),
-            StrokeKind::Inside,
-        );
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            text,
-            FontId::monospace(8.0),
-            color,
-        );
-    }
 }
 
 #[cfg(test)]

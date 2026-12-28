@@ -154,6 +154,15 @@ pub struct PlaylistSummary {
     pub external_url: Option<String>,
 }
 
+/// Discovered Spotify Connect playback device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpotifyDevice {
+    pub id: String,
+    pub name: String,
+    pub device_type: String,
+    pub is_active: bool,
+}
+
 /// Active tab inside the Winamp Modern lower `CONFIG` drawer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConfigTab {
@@ -441,6 +450,8 @@ pub enum PlayerCommand {
     },
     DisconnectSpotify,
     PollSpotifyNow,
+    RefreshSpotifyDevices,
+    SelectSpotifyDevice(Option<String>),
     RefreshSpotifyLibrary,
     LoadPlaylistTracks {
         playlist_id: String,
@@ -492,6 +503,7 @@ pub enum PlayerCommand {
 #[derive(Debug, Clone)]
 pub enum PlayerEvent {
     SpotifyStateChanged(SpotifyConnectionState),
+    SpotifyDevicesLoaded(Vec<SpotifyDevice>),
     PlaybackSynced {
         track: TrackMetadata,
         status: PlaybackStatus,

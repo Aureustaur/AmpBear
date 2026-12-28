@@ -170,6 +170,7 @@ async fn worker_loop(
     let mut spotify_client: Option<AuthCodePkceSpotify> = None;
     let mut user_name = String::new();
     let mut last_device: Option<String> = None;
+    let mut selected_device_id: Option<String> = None;
     let mut active_backend = ActiveBackend::Demo;
     let mut current_local_track: Option<TrackMetadata> = None;
     let local_engine = LocalAudioEngine::new();
@@ -213,6 +214,9 @@ async fn worker_loop(
                                     ),
                                 );
                                 poll_and_emit(&client, &user_name, &mut last_device, &evt_tx, &egui_ctx).await;
+                                if let Ok(devices) = spotify::fetch_devices(&http, &client).await {
+                                    emit(&evt_tx, &egui_ctx, PlayerEvent::SpotifyDevicesLoaded(devices));
+                                }
                                 refresh_spotify_library(&http, &client, &evt_tx, &egui_ctx).await;
                                 spotify_client = Some(client);
                             }
@@ -263,6 +267,9 @@ async fn worker_loop(
                                     PlayerEvent::Notice(format!("Connected to Spotify as {user_name}")),
                                 );
                                 poll_and_emit(&client, &user_name, &mut last_device, &evt_tx, &egui_ctx).await;
+                                if let Ok(devices) = spotify::fetch_devices(&http, &client).await {
+                                    emit(&evt_tx, &egui_ctx, PlayerEvent::SpotifyDevicesLoaded(devices));
+                                }
                                 refresh_spotify_library(&http, &client, &evt_tx, &egui_ctx).await;
                                 spotify_client = Some(client);
                             }
@@ -304,6 +311,21 @@ async fn worker_loop(
                             poll_and_emit(client, &user_name, &mut last_device, &evt_tx, &egui_ctx).await;
                         }
                     }
+                    PlayerCommand::RefreshSpotifyDevices => {
+                        if let Some(ref client) = spotify_client {
+                            match spotify::fetch_devices(&http, client).await {
+                                Ok(devices) => emit(
+                                    &evt_tx,
+                                    &egui_ctx,
+                                    PlayerEvent::SpotifyDevicesLoaded(devices),
+                                ),
+                                Err(err) => emit(&evt_tx, &egui_ctx, PlayerEvent::Error(err)),
+                            }
+                        }
+                    }
+                    PlayerCommand::SelectSpotifyDevice(dev_id) => {
+                        selected_device_id = dev_id;
+                    }
                     PlayerCommand::RefreshSpotifyLibrary => {
                         if let Some(ref client) = spotify_client {
                             refresh_spotify_library(&http, client, &evt_tx, &egui_ctx).await;
@@ -334,6 +356,7 @@ async fn worker_loop(
                                 client,
                                 &track_id,
                                 context_playlist_id.as_deref(),
+                                selected_device_id.as_deref(),
                             )
                             .await
                             {
@@ -350,7 +373,13 @@ async fn worker_loop(
                             local_engine.stop();
                             current_local_track = None;
                             active_backend = ActiveBackend::Spotify;
-                            match spotify::play_playlist(&http, client, &playlist_id).await {
+                            match spotify::play_playlist(
+                                &http,
+                                client,
+                                &playlist_id,
+                                selected_device_id.as_deref(),
+                            )
+                            .await {
                                 Ok(()) => {
                                     tokio::time::sleep(POST_COMMAND_POLL_DELAY).await;
                                     poll_and_emit(client, &user_name, &mut last_device, &evt_tx, &egui_ctx).await;
@@ -564,7 +593,9 @@ async fn worker_loop(
                             continue;
                         };
                         let result = match cmd {
-                            PlayerCommand::Play => spotify::play(&http, client).await,
+                            PlayerCommand::Play => {
+                                spotify::play(&http, client, selected_device_id.as_deref()).await
+                            }
                             PlayerCommand::Pause => spotify::pause(client).await,
                             PlayerCommand::Stop => spotify::stop(client).await,
                             PlayerCommand::NextTrack => spotify::next_track(client).await,

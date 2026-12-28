@@ -2,13 +2,13 @@ use std::time::{Duration, Instant};
 
 use egui::{Vec2, ViewportBuilder, ViewportCommand, ViewportId};
 
-use crate::artwork::ArtCache;
+use crate::artwork::{self, ArtCache};
 use crate::config::{self, AppSettings};
 use crate::local_audio;
 use crate::state::{
     ActiveBackend, ConfigTab, EqState, LayoutState, LibraryState, LibraryTab, PlaybackState,
-    PlaybackStatus, PlayerCommand, PlayerEvent, RepeatMode, SpotifyConnectionState, TrackMetadata,
-    TrackSource,
+    PlaybackStatus, PlayerCommand, PlayerEvent, RepeatMode, SpotifyConnectionState, SpotifyDevice,
+    TrackMetadata, TrackSource,
 };
 use crate::theme;
 use crate::ui::art;
@@ -70,7 +70,10 @@ pub struct AmpBearApp {
     pre_mute_volume: f32,
     active_backend: ActiveBackend,
     worker: WorkerBridge,
+    brand_icon: Option<egui::TextureHandle>,
     spotify_state: SpotifyConnectionState,
+    spotify_devices: Vec<SpotifyDevice>,
+    selected_spotify_device: Option<String>,
     spotify_client_id_input: String,
     available_devices: Vec<String>,
     new_folder_input: String,
@@ -110,6 +113,16 @@ impl AmpBearApp {
         let playback = PlaybackState::new(initial_track, settings.volume, settings.balance);
         let pre_mute_volume = settings.volume.max(0.25);
         let worker = WorkerBridge::spawn(cc.egui_ctx.clone());
+        let brand_icon =
+            artwork::decode_image_to_rgba(include_bytes!("../assets/ampbear-icon.png"), 128)
+                .ok()
+                .map(|(w, h, rgba)| {
+                    cc.egui_ctx.load_texture(
+                        "ampbear_brand_icon",
+                        egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba),
+                        egui::TextureOptions::LINEAR,
+                    )
+                });
 
         if let Some(client_id) = settings.resolve_spotify_client_id() {
             worker.send(PlayerCommand::RestoreSpotifySession { client_id });
@@ -134,7 +147,10 @@ impl AmpBearApp {
             pre_mute_volume,
             active_backend: ActiveBackend::Demo,
             worker,
+            brand_icon,
             spotify_state: SpotifyConnectionState::Disconnected,
+            spotify_devices: Vec::new(),
+            selected_spotify_device: None,
             spotify_client_id_input,
             available_devices,
             new_folder_input: String::new(),
@@ -237,7 +253,19 @@ impl AmpBearApp {
         for event in self.worker.drain_events() {
             match event {
                 PlayerEvent::SpotifyStateChanged(state) => {
+                    if state.is_connected()
+                        && matches!(self.playback.track.source, TrackSource::Demo)
+                        && self.playback.status == PlaybackStatus::Stopped
+                    {
+                        self.playback.track.artist = "SPOTIFY CONNECTED".to_string();
+                        self.playback.track.title =
+                            "Click a playlist or track below to play".to_string();
+                        self.cached_marquee = self.playback.track.marquee_text();
+                    }
                     self.spotify_state = state;
+                }
+                PlayerEvent::SpotifyDevicesLoaded(devices) => {
+                    self.spotify_devices = devices;
                 }
                 PlayerEvent::PlaybackSynced {
                     track,
@@ -731,6 +759,15 @@ impl AmpBearApp {
         }
         if sa.sync_spotify {
             self.worker.send(PlayerCommand::PollSpotifyNow);
+            self.worker.send(PlayerCommand::RefreshSpotifyDevices);
+        }
+        if sa.refresh_spotify_devices {
+            self.worker.send(PlayerCommand::RefreshSpotifyDevices);
+        }
+        if sa.spotify_device_changed {
+            self.worker.send(PlayerCommand::SelectSpotifyDevice(
+                self.selected_spotify_device.clone(),
+            ));
         }
     }
 
@@ -844,6 +881,8 @@ impl AmpBearApp {
                         &mut self.settings,
                         &mut self.layout,
                         &self.spotify_state,
+                        &self.spotify_devices,
+                        &mut self.selected_spotify_device,
                         &mut self.spotify_client_id_input,
                         &self.available_devices,
                         &mut self.new_folder_input,
@@ -930,6 +969,7 @@ impl AmpBearApp {
                 egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
                     transport::render_windowshade_bar(
                         ui,
+                        self.brand_icon.as_ref(),
                         &self.playback,
                         &self.visualizer,
                         &self.cached_marquee,
@@ -1000,6 +1040,7 @@ impl eframe::App for AmpBearApp {
             .show(ctx, |ui| {
                 transport::render_deck_header(
                     ui,
+                    self.brand_icon.as_ref(),
                     &mut self.layout,
                     &mut self.playback,
                     self.muted,
@@ -1033,6 +1074,8 @@ impl eframe::App for AmpBearApp {
                     &mut self.library,
                     &mut self.art_cache,
                     &self.spotify_state,
+                    &self.spotify_devices,
+                    &mut self.selected_spotify_device,
                     &mut self.spotify_client_id_input,
                     &self.available_devices,
                     &mut self.new_folder_input,
@@ -1053,7 +1096,7 @@ impl eframe::App for AmpBearApp {
 
 fn ready_track() -> TrackMetadata {
     TrackMetadata {
-        title: "Open File (⏏), Drop Audio, or Connect Spotify".to_string(),
+        title: "Open File, Drop Audio, or Connect Spotify".to_string(),
         artist: "AMPBEAR READY".to_string(),
         album: String::new(),
         duration_ms: 0,
