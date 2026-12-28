@@ -154,6 +154,50 @@ pub struct PlaylistSummary {
     pub external_url: Option<String>,
 }
 
+/// Active tab inside the Winamp Modern lower `CONFIG` drawer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConfigTab {
+    #[default]
+    Spotify,
+    Audio,
+    Equalizer,
+}
+
+/// 10-band graphic equalizer state for the Winamp Modern drawer.
+#[derive(Debug, Clone)]
+pub struct EqState {
+    pub enabled: bool,
+    pub auto: bool,
+    pub preamp_db: f32,
+    pub bands_db: [f32; 10],
+}
+
+impl Default for EqState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            auto: false,
+            preamp_db: 0.0,
+            bands_db: [0.0; 10],
+        }
+    }
+}
+
+impl EqState {
+    pub fn reset(&mut self) {
+        self.preamp_db = 0.0;
+        self.bands_db = [0.0; 10];
+    }
+
+    /// Converts the active preamp dB setting to a linear gain multiplier.
+    pub fn preamp_gain(&self) -> f32 {
+        if !self.enabled {
+            return 1.0;
+        }
+        10.0_f32.powf(self.preamp_db.clamp(-12.0, 12.0) / 20.0)
+    }
+}
+
 /// Active tab inside the tabbed Library module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LibraryTab {
@@ -595,5 +639,20 @@ mod tests {
         assert_eq!(format_mm_ss(0), "00:00");
         assert_eq!(format_mm_ss(65_000), "01:05");
         assert_eq!(format_mm_ss(600_999), "10:00");
+    }
+
+    #[test]
+    fn eq_state_reset_and_gain() {
+        let mut eq = EqState {
+            enabled: true,
+            auto: true,
+            preamp_db: 6.0,
+            bands_db: [3.0; 10],
+        };
+        assert!(eq.preamp_gain() > 1.5);
+        eq.reset();
+        assert_eq!(eq.preamp_db, 0.0);
+        assert!(eq.bands_db.iter().all(|&b| b == 0.0));
+        assert!((eq.preamp_gain() - 1.0).abs() < 0.001);
     }
 }

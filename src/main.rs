@@ -49,8 +49,8 @@ fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("AmpBear")
         .with_app_id("ampbear")
-        .with_inner_size([540.0, 520.0])
-        .with_min_inner_size([440.0, 48.0]);
+        .with_inner_size([620.0, 469.0])
+        .with_min_inner_size([580.0, 40.0]);
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(icon);
     }

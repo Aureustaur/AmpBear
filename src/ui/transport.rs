@@ -1,20 +1,25 @@
-use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
+use egui::{
+    Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind,
+    Ui, Vec2,
+};
 
 use crate::artwork::ArtCache;
 use crate::config::AppSettings;
 use crate::state::{
-    LayoutState, LibraryState, PlaybackState, PlaybackStatus, SpotifyConnectionState,
+    ConfigTab, EqState, LayoutState, LibraryState, PlaybackState, PlaybackStatus,
+    SpotifyConnectionState,
 };
 use crate::theme::{
-    self, ACCENT_AMBER, AMBER_BG, CHASSIS_RAISED, DARK_BEVEL, LCD_BG, LCD_DIM, LCD_PILL_BG,
-    LCD_PRIMARY, TEXT_MUTED, TEXT_PRIMARY, TransportIcon,
+    self, ACCENT_AMBER, CHROME_TOP, DARK_BEVEL, DRAWER_BG, GOLD_RAIL, LCD_BG, LCD_DIM, LCD_GLASS,
+    LCD_GRID, LCD_TICKER_BG, SEEK_LIME, STEEL_BOT, STEEL_EDGE, STEEL_MID, STEEL_TOP, TEXT_MUTED,
+    TEXT_PRIMARY, TITLE_BAR_BG, TransportIcon,
 };
 use crate::ui::art::{self, ArtActions};
 use crate::ui::library::{self, LibraryActions};
 use crate::ui::settings::{self, SettingsActions};
-use crate::ui::visualizer::{self, VisualizerState};
+use crate::ui::visualizer::{self, BAND_COUNT, VisualizerState};
 
-/// User actions emitted by the Transport Deck during a frame.
+/// User actions emitted by the Winamp 5.x Modern deck during a frame.
 #[derive(Debug, Default)]
 pub struct DeckActions {
     pub prev_track: bool,
@@ -23,14 +28,18 @@ pub struct DeckActions {
     pub stop: bool,
     pub next_track: bool,
     pub open_file: bool,
+    pub browse_folder: bool,
+    pub rescan_local: bool,
+    pub quit: bool,
     pub seek_fraction: Option<f32>,
     pub toggle_shuffle: bool,
     pub cycle_repeat: bool,
+    pub toggle_mute: bool,
     pub toggle_mini: bool,
     pub volume_changed: bool,
     pub volume_committed: bool,
     pub dismiss_notice: bool,
-    pub open_settings: bool,
+    pub open_config_tab: Option<ConfigTab>,
     pub sync_spotify: bool,
     pub copy_auth_url: Option<String>,
     pub settings_actions: SettingsActions,
@@ -40,12 +49,14 @@ pub struct DeckActions {
     pub settings_committed: bool,
 }
 
-/// Renders the fixed Transport Deck header (always visible, never scrolled away).
+/// Renders the fixed Winamp 5.x Modern top deck (titlebar, menu bar, curved LCD visor,
+/// seek rail, circular chrome transport buttons, volume rail, and `CONFIG` tab lip).
 #[allow(clippy::too_many_arguments)]
 pub fn render_deck_header(
     ui: &mut Ui,
     layout: &mut LayoutState,
     playback: &mut PlaybackState,
+    muted: bool,
     spotify_state: &SpotifyConnectionState,
     status_notice: Option<&str>,
     visualizer: &VisualizerState,
@@ -59,27 +70,830 @@ pub fn render_deck_header(
         return actions;
     }
 
-    render_top_bar(ui, layout, playback.status, &mut actions);
+    let full_rect = ui.available_rect_before_wrap();
+    let deck_rect = Rect::from_min_size(full_rect.min, Vec2::new(full_rect.width(), 176.0));
+    if ui.is_rect_visible(deck_rect) {
+        theme::paint_metallic_surface(ui.painter(), deck_rect, STEEL_TOP, STEEL_MID, STEEL_BOT, 6);
+    }
+
+    render_winamp_titlebar(ui, layout, playback.status, &mut actions);
+    render_menu_bar(ui, layout, &mut actions);
+    ui.add_space(3.0);
+
+    ui.horizontal(|ui| {
+        ui.add_space(6.0);
+        let visor_w = (ui.available_width() - 56.0).max(320.0);
+        render_lcd_visor(
+            ui,
+            visor_w,
+            playback,
+            visualizer,
+            marquee_text,
+            marquee_offset,
+        );
+
+        // Right-hand stacked glossy chrome capsules (REP / SHF).
+        ui.add_space(4.0);
+        ui.vertical(|ui| {
+            ui.add_space(12.0);
+            if theme::draw_chrome_capsule(
+                ui,
+                playback.repeat.label(),
+                playback.repeat.is_active(),
+                "Cycle repeat mode (Off / All / One)",
+            )
+            .clicked()
+            {
+                actions.cycle_repeat = true;
+            }
+            ui.add_space(6.0);
+            if theme::draw_chrome_capsule(ui, "SHF", playback.shuffle, "Toggle shuffle").clicked() {
+                actions.toggle_shuffle = true;
+            }
+        });
+    });
+
     ui.add_space(4.0);
-    render_lcd_panel(ui, playback, marquee_text, marquee_offset);
-    ui.add_space(5.0);
-    render_seek_bar(ui, playback, &mut actions);
-    ui.add_space(5.0);
-    render_controls_row(ui, playback, &mut actions);
-    ui.add_space(4.0);
-    render_volume_balance_row(ui, playback, &mut actions);
-    ui.add_space(4.0);
-    render_status_strip(ui, spotify_state, status_notice, &mut actions);
+
+    // Seek bar + right capsule dock well (⏏ / PL / ART / VIS).
+    ui.horizontal(|ui| {
+        ui.add_space(8.0);
+        let right_well_w = 158.0;
+        let seek_w = (ui.available_width() - right_well_w - 14.0).max(160.0);
+        let mut seek_frac = playback.progress_fraction();
+        let seek_resp = theme::draw_winamp_rail_slider(
+            ui,
+            ui.id().with("main_seek_rail"),
+            &mut seek_frac,
+            0.0..=1.0,
+            false,
+            seek_w,
+        )
+        .on_hover_text("Seek track");
+        if seek_resp.clicked() || seek_resp.drag_stopped() {
+            actions.seek_fraction = Some(seek_frac);
+        }
+
+        ui.add_space(4.0);
+        let (well_rect, _) = ui.allocate_exact_size(Vec2::new(right_well_w, 21.0), Sense::hover());
+        if ui.is_rect_visible(well_rect) {
+            ui.painter().rect_filled(
+                well_rect,
+                CornerRadius::same(10),
+                Color32::from_rgb(0x16, 0x19, 0x22),
+            );
+            ui.painter().rect_stroke(
+                well_rect,
+                CornerRadius::same(10),
+                Stroke::new(1.0_f32, STEEL_EDGE.linear_multiply(0.35)),
+                StrokeKind::Inside,
+            );
+        }
+        ui.allocate_new_ui(
+            egui::UiBuilder::new()
+                .max_rect(well_rect.shrink2(Vec2::new(4.0, 2.0)))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                if theme::draw_chrome_capsule(ui, "⏏", false, "Open local audio file...").clicked()
+                {
+                    actions.open_file = true;
+                }
+                if theme::draw_chrome_capsule(
+                    ui,
+                    "PL",
+                    layout.show_library,
+                    "Toggle Playlist / Library",
+                )
+                .clicked()
+                {
+                    layout.toggle_lib();
+                }
+                if theme::draw_chrome_capsule(ui, "ART", layout.show_art, "Toggle Album Art")
+                    .clicked()
+                {
+                    layout.toggle_art();
+                }
+                if theme::draw_chrome_capsule(
+                    ui,
+                    "VIS",
+                    layout.show_visualizer,
+                    "Toggle expanded Spectrum Analyzer",
+                )
+                .clicked()
+                {
+                    layout.toggle_vis();
+                }
+            },
+        );
+    });
+
+    ui.add_space(3.0);
+
+    // Sculpted bottom row: 5 circular chrome transport buttons + mute/volume + Spotify status + CONFIG lip.
+    ui.horizontal(|ui| {
+        ui.add_space(6.0);
+        ui.spacing_mut().item_spacing.x = 2.0;
+
+        if theme::draw_chrome_circle_button(
+            ui,
+            TransportIcon::Prev,
+            24.0,
+            false,
+            false,
+            "Previous / Restart track",
+        )
+        .clicked()
+        {
+            actions.prev_track = true;
+        }
+        if theme::draw_chrome_circle_button(
+            ui,
+            TransportIcon::Play,
+            29.0,
+            true,
+            playback.status == PlaybackStatus::Playing,
+            "Play",
+        )
+        .clicked()
+        {
+            actions.play = true;
+        }
+        if theme::draw_chrome_circle_button(
+            ui,
+            TransportIcon::Pause,
+            24.0,
+            false,
+            playback.status == PlaybackStatus::Paused,
+            "Pause",
+        )
+        .clicked()
+        {
+            actions.pause = true;
+        }
+        if theme::draw_chrome_circle_button(
+            ui,
+            TransportIcon::Stop,
+            24.0,
+            false,
+            playback.status == PlaybackStatus::Stopped,
+            "Stop",
+        )
+        .clicked()
+        {
+            actions.stop = true;
+        }
+        if theme::draw_chrome_circle_button(
+            ui,
+            TransportIcon::Next,
+            24.0,
+            false,
+            false,
+            "Next track",
+        )
+        .clicked()
+        {
+            actions.next_track = true;
+        }
+
+        ui.add_space(8.0);
+        if theme::draw_mute_circle_button(ui, muted).clicked() {
+            actions.toggle_mute = true;
+        }
+
+        let vol_w = 104.0;
+        let vol_resp = theme::draw_winamp_rail_slider(
+            ui,
+            ui.id().with("main_vol_rail"),
+            &mut playback.volume,
+            0.0..=1.0,
+            false,
+            vol_w,
+        )
+        .on_hover_text(format!(
+            "Volume: {}%",
+            (playback.volume * 100.0).round() as u32
+        ));
+        if vol_resp.changed() {
+            actions.volume_changed = true;
+            actions.settings_changed = true;
+        }
+        if vol_resp.drag_stopped() {
+            actions.settings_committed = true;
+            actions.volume_committed = true;
+        }
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_space(8.0);
+            ui.spacing_mut().item_spacing.x = 6.0;
+
+            // Iconic Winamp lightning accent emblem.
+            let (bolt_rect, bolt_resp) =
+                ui.allocate_exact_size(Vec2::new(16.0, 20.0), Sense::click());
+            if bolt_resp.clicked() {
+                actions.open_config_tab = Some(ConfigTab::Spotify);
+            }
+            if ui.is_rect_visible(bolt_rect) {
+                let c = bolt_rect.center();
+                ui.painter().add(Shape::convex_polygon(
+                    vec![
+                        c + Vec2::new(2.0, -8.0),
+                        c + Vec2::new(-5.0, 1.0),
+                        c + Vec2::new(0.0, 1.0),
+                        c + Vec2::new(-2.0, 8.0),
+                        c + Vec2::new(5.0, -1.0),
+                        c + Vec2::new(0.0, -1.0),
+                    ],
+                    ACCENT_AMBER,
+                    Stroke::new(0.8_f32, Color32::from_rgb(0xC9, 0x3C, 0x00)),
+                ));
+            }
+            bolt_resp.on_hover_text("AmpBear Spotify Connect");
+
+            // CONFIG sculpted tab toggle.
+            let (cfg_rect, cfg_resp) =
+                ui.allocate_exact_size(Vec2::new(60.0, 20.0), Sense::click());
+            if cfg_resp.clicked() {
+                layout.toggle_cfg();
+            }
+            if ui.is_rect_visible(cfg_rect) {
+                let painter = ui.painter();
+                let (t, m, b) = if layout.show_settings {
+                    (STEEL_TOP, STEEL_MID, DRAWER_BG)
+                } else if cfg_resp.hovered() {
+                    (STEEL_TOP, STEEL_MID, STEEL_BOT)
+                } else {
+                    (STEEL_MID, STEEL_BOT, DARK_BEVEL)
+                };
+                theme::paint_metallic_surface(painter, cfg_rect, t, m, b, 3);
+                if layout.show_settings {
+                    painter.line_segment(
+                        [
+                            Pos2::new(cfg_rect.left() + 6.0, cfg_rect.bottom() - 2.0),
+                            Pos2::new(cfg_rect.right() - 6.0, cfg_rect.bottom() - 2.0),
+                        ],
+                        Stroke::new(1.5_f32, GOLD_RAIL),
+                    );
+                }
+                painter.text(
+                    cfg_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "CONFIG",
+                    FontId::monospace(8.5),
+                    if layout.show_settings {
+                        ACCENT_AMBER
+                    } else {
+                        CHROME_TOP
+                    },
+                );
+            }
+            cfg_resp.on_hover_text("Toggle CONFIG drawer (Equalizer, Spotify, Audio)");
+
+            // Quick Spotify status pill.
+            match spotify_state {
+                SpotifyConnectionState::Disconnected => {
+                    if theme::draw_lcd_pill(ui, "● SPOTIFY", false)
+                        .on_hover_text("Connect Spotify OAuth PKCE")
+                        .clicked()
+                    {
+                        actions.open_config_tab = Some(ConfigTab::Spotify);
+                    }
+                }
+                SpotifyConnectionState::Authorizing { auth_url } => {
+                    if theme::draw_lcd_pill(ui, "● AUTH...", true)
+                        .on_hover_text("Waiting for browser auth — click to copy URL")
+                        .clicked()
+                    {
+                        actions.copy_auth_url = Some(auth_url.clone());
+                    }
+                }
+                SpotifyConnectionState::Connected {
+                    user_name,
+                    device_name,
+                } => {
+                    let dev = device_name.as_deref().unwrap_or("idle");
+                    if theme::draw_primary_pill(ui, "● SPOTIFY")
+                        .on_hover_text(format!("Connected: {user_name} ({dev}) — click to sync"))
+                        .clicked()
+                    {
+                        actions.sync_spotify = true;
+                    }
+                }
+                SpotifyConnectionState::Error(err) => {
+                    if theme::draw_lcd_pill(ui, "● ERR", true)
+                        .on_hover_text(err)
+                        .clicked()
+                    {
+                        actions.open_config_tab = Some(ConfigTab::Spotify);
+                    }
+                }
+            }
+        });
+    });
+
+    if let Some(notice) = status_notice {
+        ui.add_space(4.0);
+        render_notice_toast(ui, notice, &mut actions);
+    }
 
     actions
 }
 
-/// Renders docked modules inside a vertical `ScrollArea` so nothing is ever clipped.
+fn render_winamp_titlebar(
+    ui: &mut Ui,
+    layout: &mut LayoutState,
+    status: PlaybackStatus,
+    actions: &mut DeckActions,
+) {
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        CornerRadius {
+            nw: 5,
+            ne: 5,
+            sw: 0,
+            se: 0,
+        },
+        TITLE_BAR_BG,
+    );
+
+    // Mini LED emblem on left.
+    let led_col = match status {
+        PlaybackStatus::Playing => SEEK_LIME,
+        PlaybackStatus::Paused => ACCENT_AMBER,
+        PlaybackStatus::Stopped => GOLD_RAIL,
+    };
+    painter.circle_filled(Pos2::new(rect.left() + 10.0, rect.center().y), 3.2, led_col);
+
+    // Twin iconic Winamp gold horizontal rails flanking centered "AMPBEAR".
+    let title_center = rect.center().x - 16.0;
+    let rail_col = Stroke::new(1.2_f32, GOLD_RAIL);
+    let left_end = title_center - 38.0;
+    let right_start = title_center + 38.0;
+    let right_end = rect.right() - 64.0;
+    for dy in [-2.5_f32, 0.5_f32, 3.5_f32] {
+        painter.line_segment(
+            [
+                Pos2::new(rect.left() + 20.0, rect.center().y + dy),
+                Pos2::new(left_end, rect.center().y + dy),
+            ],
+            rail_col,
+        );
+        if right_end > right_start {
+            painter.line_segment(
+                [
+                    Pos2::new(right_start, rect.center().y + dy),
+                    Pos2::new(right_end, rect.center().y + dy),
+                ],
+                rail_col,
+            );
+        }
+    }
+
+    painter.text(
+        Pos2::new(title_center, rect.center().y),
+        Align2::CENTER_CENTER,
+        "AMPBEAR",
+        FontId::monospace(9.5),
+        CHROME_TOP,
+    );
+
+    // Right micro WindowShade / Dock toggle buttons.
+    let controls_rect = Rect::from_min_max(
+        Pos2::new(rect.right() - 58.0, rect.top() + 1.0),
+        Pos2::new(rect.right() - 4.0, rect.bottom() - 1.0),
+    );
+    ui.allocate_new_ui(
+        egui::UiBuilder::new()
+            .max_rect(controls_rect)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            if theme::draw_lcd_pill(ui, "_", layout.mini_mode)
+                .on_hover_text("WindowShade mini mode")
+                .clicked()
+            {
+                actions.toggle_mini = true;
+            }
+            let mode = if layout.docked_mode { "DCK" } else { "FLT" };
+            if theme::draw_lcd_pill(ui, mode, !layout.docked_mode)
+                .on_hover_text("Toggle Docked vs Floating OS windows")
+                .clicked()
+            {
+                layout.toggle_docked();
+            }
+        },
+    );
+}
+
+fn render_menu_bar(ui: &mut Ui, layout: &mut LayoutState, actions: &mut DeckActions) {
+    ui.horizontal(|ui| {
+        ui.add_space(6.0);
+        ui.spacing_mut().item_spacing.x = 8.0;
+
+        ui.menu_button(
+            RichText::new("File")
+                .monospace()
+                .size(9.5)
+                .color(CHROME_TOP),
+            |ui| {
+                if ui.button("Open Audio File...").clicked() {
+                    actions.open_file = true;
+                    ui.close_menu();
+                }
+                if ui.button("Add Music Folder...").clicked() {
+                    actions.browse_folder = true;
+                    ui.close_menu();
+                }
+                if ui.button("Rescan Local Library").clicked() {
+                    actions.rescan_local = true;
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("Quit").clicked() {
+                    actions.quit = true;
+                    ui.close_menu();
+                }
+            },
+        );
+
+        ui.menu_button(
+            RichText::new("Play")
+                .monospace()
+                .size(9.5)
+                .color(CHROME_TOP),
+            |ui| {
+                if ui.button("Play").clicked() {
+                    actions.play = true;
+                    ui.close_menu();
+                }
+                if ui.button("Pause").clicked() {
+                    actions.pause = true;
+                    ui.close_menu();
+                }
+                if ui.button("Stop").clicked() {
+                    actions.stop = true;
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("Previous Track").clicked() {
+                    actions.prev_track = true;
+                    ui.close_menu();
+                }
+                if ui.button("Next Track").clicked() {
+                    actions.next_track = true;
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("Toggle Shuffle").clicked() {
+                    actions.toggle_shuffle = true;
+                    ui.close_menu();
+                }
+                if ui.button("Cycle Repeat").clicked() {
+                    actions.cycle_repeat = true;
+                    ui.close_menu();
+                }
+            },
+        );
+
+        ui.menu_button(
+            RichText::new("Options")
+                .monospace()
+                .size(9.5)
+                .color(CHROME_TOP),
+            |ui| {
+                if ui.button("Spotify Connect...").clicked() {
+                    actions.open_config_tab = Some(ConfigTab::Spotify);
+                    ui.close_menu();
+                }
+                if ui.button("Equalizer...").clicked() {
+                    actions.open_config_tab = Some(ConfigTab::Equalizer);
+                    ui.close_menu();
+                }
+                if ui.button("Audio & Folders...").clicked() {
+                    actions.open_config_tab = Some(ConfigTab::Audio);
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("Toggle Docked / Floating Viewports").clicked() {
+                    layout.toggle_docked();
+                    ui.close_menu();
+                }
+            },
+        );
+
+        ui.menu_button(
+            RichText::new("View")
+                .monospace()
+                .size(9.5)
+                .color(CHROME_TOP),
+            |ui| {
+                if ui.button("Playlist / Library (PL)").clicked() {
+                    layout.toggle_lib();
+                    ui.close_menu();
+                }
+                if ui.button("Album Art (ART)").clicked() {
+                    layout.toggle_art();
+                    ui.close_menu();
+                }
+                if ui.button("Big Spectrum Analyzer (VIS)").clicked() {
+                    layout.toggle_vis();
+                    ui.close_menu();
+                }
+                if ui.button("WindowShade Mini (_)").clicked() {
+                    actions.toggle_mini = true;
+                    ui.close_menu();
+                }
+            },
+        );
+    });
+}
+
+fn render_lcd_visor(
+    ui: &mut Ui,
+    width: f32,
+    playback: &PlaybackState,
+    visualizer: &VisualizerState,
+    marquee_text: &str,
+    marquee_offset: f32,
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 64.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+
+    let painter = ui.painter();
+    let rad = CornerRadius::same(7);
+    painter.rect_filled(rect, rad, LCD_GLASS);
+    // Subtle recessed glass bezel.
+    painter.rect_stroke(
+        rect,
+        rad,
+        Stroke::new(1.5_f32, DARK_BEVEL),
+        StrokeKind::Inside,
+    );
+    painter.rect_stroke(
+        rect.shrink(1.5),
+        CornerRadius::same(6),
+        Stroke::new(0.8_f32, STEEL_EDGE.linear_multiply(0.3)),
+        StrokeKind::Inside,
+    );
+
+    // Top-half upper visor area (clock + badges | mirrored BEAT meter | embedded 16-band spectrum).
+    let upper_bot = rect.bottom() - 21.0;
+
+    // 1. Left: state glyph + lime clock.
+    let glyph = match playback.status {
+        PlaybackStatus::Playing => "▶",
+        PlaybackStatus::Paused => "❚❚",
+        PlaybackStatus::Stopped => "■",
+    };
+    painter.text(
+        Pos2::new(rect.left() + 10.0, rect.top() + 20.0),
+        Align2::LEFT_CENTER,
+        glyph,
+        FontId::monospace(9.5),
+        if playback.status == PlaybackStatus::Playing {
+            SEEK_LIME
+        } else {
+            LCD_DIM
+        },
+    );
+    painter.text(
+        Pos2::new(rect.left() + 23.0, rect.top() + 20.0),
+        Align2::LEFT_CENTER,
+        playback.formatted_elapsed(),
+        FontId::monospace(21.0),
+        SEEK_LIME,
+    );
+
+    // 2. Micro status badges (KBPS / KHZ / STEREO / SRC).
+    let badge_x = rect.left() + 100.0;
+    let badge_top = rect.top() + 7.0;
+    ui.allocate_new_ui(
+        egui::UiBuilder::new()
+            .max_rect(Rect::from_min_max(
+                Pos2::new(badge_x, badge_top),
+                Pos2::new(badge_x + 128.0, upper_bot),
+            ))
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+        |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
+            ui.horizontal(|ui| {
+                if playback.track.bitrate_kbps > 0 {
+                    theme::draw_spec_badge(
+                        ui,
+                        &format!("{}K", playback.track.bitrate_kbps),
+                        ACCENT_AMBER,
+                        LCD_BG,
+                    );
+                }
+                theme::draw_spec_badge(
+                    ui,
+                    &format!("{}kHz", (playback.track.sample_rate_hz / 1000).max(1)),
+                    ACCENT_AMBER,
+                    LCD_BG,
+                );
+                theme::draw_spec_badge(ui, playback.track.source.pill_label(), TEXT_MUTED, LCD_BG);
+            });
+            ui.horizontal(|ui| {
+                theme::draw_spec_badge(ui, playback.track.channel_label(), SEEK_LIME, LCD_BG);
+                if playback.shuffle {
+                    theme::draw_spec_badge(ui, "SHF", SEEK_LIME, LCD_BG);
+                }
+                if playback.repeat.is_active() {
+                    theme::draw_spec_badge(ui, playback.repeat.label(), SEEK_LIME, LCD_BG);
+                }
+            });
+        },
+    );
+
+    // 3. Center: Iconic mirrored Winamp stereo BEAT meter (L ◀━━━ BEAT ━━━▶ R).
+    let painter = ui.painter();
+    let beat_left = badge_x + 132.0;
+    let spec_w = 104.0;
+    let beat_right = (rect.right() - spec_w - 14.0).max(beat_left + 40.0);
+    let beat_mid_x = (beat_left + beat_right) * 0.5;
+    let energy_l = visualizer.bands[1..6].iter().sum::<f32>() / 5.0;
+    let energy_r = visualizer.bands[6..11].iter().sum::<f32>() / 5.0;
+    let half_span = ((beat_right - beat_left) * 0.5 - 4.0).max(16.0);
+    let cols = 10_usize;
+    let step = half_span / cols as f32;
+
+    for side in [-1.0_f32, 1.0_f32] {
+        let energy = if side < 0.0 { energy_l } else { energy_r };
+        let lit_cols = (energy * cols as f32 * 1.4).round() as usize;
+        for c in 0..cols {
+            let x = beat_mid_x + side * (c as f32 * step + 2.0);
+            let bar_h = 4.0 + (c as f32 / (cols - 1) as f32) * 14.0;
+            let top = rect.top() + 24.0 - bar_h;
+            let col = if c < lit_cols {
+                SEEK_LIME.linear_multiply(0.85)
+            } else {
+                LCD_GRID
+            };
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(x - step * 0.34, top),
+                    Pos2::new(x + step * 0.34, rect.top() + 24.0),
+                ),
+                CornerRadius::ZERO,
+                col,
+            );
+        }
+    }
+    painter.text(
+        Pos2::new(beat_mid_x, rect.top() + 31.0),
+        Align2::CENTER_CENTER,
+        "BEAT",
+        FontId::monospace(7.5),
+        SEEK_LIME.linear_multiply(0.85),
+    );
+    painter.text(
+        Pos2::new(beat_left + 2.0, rect.top() + 31.0),
+        Align2::LEFT_CENTER,
+        "L",
+        FontId::monospace(7.5),
+        TEXT_MUTED,
+    );
+    painter.text(
+        Pos2::new(beat_right - 2.0, rect.top() + 31.0),
+        Align2::RIGHT_CENTER,
+        "R",
+        FontId::monospace(7.5),
+        TEXT_MUTED,
+    );
+
+    // 4. Right: Live embedded 16-band LCD spectrum analyzer on green dot grid.
+    let spec_rect = Rect::from_min_max(
+        Pos2::new(rect.right() - spec_w - 8.0, rect.top() + 6.0),
+        Pos2::new(rect.right() - 8.0, upper_bot - 2.0),
+    );
+    painter.rect_filled(spec_rect, CornerRadius::same(2), LCD_BG);
+    let rows = 8_usize;
+    let bars = 16_usize;
+    let bw = (spec_rect.width() - (bars - 1) as f32 * 1.5) / bars as f32;
+    let rh = (spec_rect.height() - (rows - 1) as f32 * 1.0) / rows as f32;
+    for i in 0..bars {
+        let src = (i * BAND_COUNT) / bars;
+        let lit = (visualizer.bands[src] * rows as f32).round() as usize;
+        let peak_row = if visualizer.peaks[src] > 0.05 {
+            Some(
+                ((visualizer.peaks[src] * rows as f32).ceil() as usize)
+                    .saturating_sub(1)
+                    .min(rows - 1),
+            )
+        } else {
+            None
+        };
+        let x = spec_rect.left() + i as f32 * (bw + 1.5);
+        for r in 0..rows {
+            let y1 = spec_rect.bottom() - r as f32 * (rh + 1.0);
+            let sr = Rect::from_min_max(Pos2::new(x, y1 - rh), Pos2::new(x + bw, y1));
+            let col = if peak_row == Some(r) && lit <= r {
+                ACCENT_AMBER
+            } else if r < lit {
+                if r >= rows - 1 {
+                    ACCENT_AMBER
+                } else {
+                    SEEK_LIME
+                }
+            } else {
+                LCD_GRID
+            };
+            painter.rect_filled(sr, CornerRadius::ZERO, col);
+        }
+    }
+
+    // 5. Bottom full-width scrolling glowing lime marquee ticker.
+    let ticker = Rect::from_min_max(
+        Pos2::new(rect.left() + 6.0, upper_bot),
+        Pos2::new(rect.right() - 6.0, rect.bottom() - 4.0),
+    );
+    painter.rect_filled(ticker, CornerRadius::same(3), LCD_TICKER_BG);
+    let clipped = painter.with_clip_rect(ticker.shrink2(Vec2::new(6.0, 0.0)));
+    let font = FontId::monospace(10.5);
+    let display_text = if playback.track.duration_ms > 0 {
+        format!(
+            "{} ({})",
+            marquee_text.to_uppercase(),
+            playback.formatted_duration()
+        )
+    } else {
+        marquee_text.to_uppercase()
+    };
+    let galley = clipped.layout_no_wrap(display_text.clone(), font.clone(), SEEK_LIME);
+    let text_w = galley.size().x;
+    let avail_w = ticker.width() - 12.0;
+    let y = ticker.center().y - galley.size().y * 0.5;
+    if text_w <= avail_w {
+        clipped.galley(Pos2::new(ticker.left() + 6.0, y), galley, SEEK_LIME);
+    } else {
+        let gap = 42.0;
+        let cycle = text_w + gap;
+        let shift = marquee_offset.rem_euclid(cycle);
+        let x0 = ticker.left() + 6.0 - shift;
+        clipped.text(
+            Pos2::new(x0, y),
+            Align2::LEFT_TOP,
+            &display_text,
+            font.clone(),
+            SEEK_LIME,
+        );
+        clipped.text(
+            Pos2::new(x0 + cycle, y),
+            Align2::LEFT_TOP,
+            &display_text,
+            font,
+            SEEK_LIME,
+        );
+    }
+}
+
+fn render_notice_toast(ui: &mut Ui, notice: &str, actions: &mut DeckActions) {
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    theme::paint_beveled_rect(ui.painter(), rect, LCD_BG, true);
+    ui.allocate_new_ui(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(Vec2::new(6.0, 1.0)))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(notice)
+                        .monospace()
+                        .size(8.5)
+                        .color(ACCENT_AMBER),
+                )
+                .truncate(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::draw_lcd_pill(ui, "×", false).clicked() {
+                    actions.dismiss_notice = true;
+                }
+            });
+        },
+    );
+}
+
+/// Renders the recessed Winamp 5.x Modern lower drawer (`CONFIG`, `VIS`, `PL`, `ART`).
 #[allow(clippy::too_many_arguments)]
 pub fn render_docked_modules(
     ui: &mut Ui,
     layout: &mut LayoutState,
-    playback: &PlaybackState,
+    config_tab: &mut ConfigTab,
+    eq: &mut EqState,
+    playback: &mut PlaybackState,
     settings: &mut AppSettings,
     library: &mut LibraryState,
     art_cache: &mut ArtCache,
@@ -94,649 +908,99 @@ pub fn render_docked_modules(
         return;
     }
 
-    egui::ScrollArea::vertical()
-        .id_salt("ampbear_dock_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            // Render CFG first so clicking "CFG" or "CONNECT SPOTIFY" is immediately visible.
-            if layout.show_settings {
-                if theme::draw_module_header(ui, "SETTINGS & SPOTIFY CONNECT") {
-                    layout.show_settings = false;
-                } else {
-                    actions.settings_actions = settings::render(
-                        ui,
-                        settings,
-                        layout,
-                        spotify_state,
-                        client_id_input,
-                        available_devices,
-                        new_folder_input,
-                    );
-                }
-                ui.add_space(5.0);
-            }
+    let drawer = egui::Frame::new()
+        .fill(DRAWER_BG)
+        .stroke(Stroke::new(1.0_f32, DARK_BEVEL))
+        .corner_radius(CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: 6,
+            se: 6,
+        })
+        .inner_margin(egui::Margin::same(6));
 
-            if layout.show_visualizer {
-                if theme::draw_module_header(ui, "SPECTRUM ANALYZER") {
-                    layout.show_visualizer = false;
-                } else {
-                    let vis_label = match playback.status {
-                        PlaybackStatus::Playing => "LIVE 20-BAND",
-                        PlaybackStatus::Paused => "PAUSED",
-                        PlaybackStatus::Stopped => "IDLE",
-                    };
-                    visualizer::render(ui, visualizer, vis_label);
-                }
-                ui.add_space(5.0);
-            }
-
-            if layout.show_library && layout.show_art && ui.available_width() >= 540.0 {
-                ui.columns(2, |cols| {
-                    if theme::draw_module_header(&mut cols[0], "LIBRARY") {
-                        layout.show_library = false;
+    drawer.show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("ampbear_dock_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if layout.show_settings {
+                    if theme::draw_module_header(ui, "CONFIG — EQUALIZER / SPOTIFY / AUDIO") {
+                        layout.show_settings = false;
                     } else {
-                        actions.library_actions = library::render(
-                            &mut cols[0],
-                            library,
-                            spotify_state.is_connected(),
-                            client_id_input,
-                        );
-                    }
-                    if theme::draw_module_header(&mut cols[1], "ALBUM ART") {
-                        layout.show_art = false;
-                    } else {
-                        actions.art_actions =
-                            art::render(&mut cols[1], &playback.track, art_cache, settings);
-                    }
-                });
-            } else {
-                if layout.show_library {
-                    if theme::draw_module_header(ui, "LIBRARY") {
-                        layout.show_library = false;
-                    } else {
-                        actions.library_actions = library::render(
+                        actions.settings_actions = settings::render(
                             ui,
-                            library,
-                            spotify_state.is_connected(),
+                            config_tab,
+                            eq,
+                            &mut playback.balance,
+                            settings,
+                            layout,
+                            spotify_state,
                             client_id_input,
+                            available_devices,
+                            new_folder_input,
                         );
                     }
                     ui.add_space(5.0);
                 }
 
-                if layout.show_art {
-                    if theme::draw_module_header(ui, "ALBUM ART") {
-                        layout.show_art = false;
+                if layout.show_visualizer {
+                    if theme::draw_module_header(ui, "SPECTRUM ANALYZER") {
+                        layout.show_visualizer = false;
                     } else {
-                        actions.art_actions = art::render(ui, &playback.track, art_cache, settings);
+                        let vis_label = match playback.status {
+                            PlaybackStatus::Playing => "LIVE 20-BAND",
+                            PlaybackStatus::Paused => "PAUSED",
+                            PlaybackStatus::Stopped => "IDLE",
+                        };
+                        visualizer::render(ui, visualizer, vis_label);
+                    }
+                    ui.add_space(5.0);
+                }
+
+                if layout.show_library && layout.show_art && ui.available_width() >= 540.0 {
+                    ui.columns(2, |cols| {
+                        if theme::draw_module_header(&mut cols[0], "PLAYLIST & LIBRARY") {
+                            layout.show_library = false;
+                        } else {
+                            actions.library_actions = library::render(
+                                &mut cols[0],
+                                library,
+                                spotify_state.is_connected(),
+                                client_id_input,
+                            );
+                        }
+                        if theme::draw_module_header(&mut cols[1], "ALBUM ART") {
+                            layout.show_art = false;
+                        } else {
+                            actions.art_actions =
+                                art::render(&mut cols[1], &playback.track, art_cache, settings);
+                        }
+                    });
+                } else {
+                    if layout.show_library {
+                        if theme::draw_module_header(ui, "PLAYLIST & LIBRARY") {
+                            layout.show_library = false;
+                        } else {
+                            actions.library_actions = library::render(
+                                ui,
+                                library,
+                                spotify_state.is_connected(),
+                                client_id_input,
+                            );
+                        }
+                        ui.add_space(5.0);
+                    }
+                    if layout.show_art {
+                        if theme::draw_module_header(ui, "ALBUM ART") {
+                            layout.show_art = false;
+                        } else {
+                            actions.art_actions =
+                                art::render(ui, &playback.track, art_cache, settings);
+                        }
                     }
                 }
-            }
-        });
-}
-
-fn render_status_strip(
-    ui: &mut Ui,
-    spotify_state: &SpotifyConnectionState,
-    status_notice: Option<&str>,
-    actions: &mut DeckActions,
-) {
-    let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::hover());
-    if !ui.is_rect_visible(rect) {
-        return;
-    }
-
-    let painter = ui.painter();
-    theme::paint_beveled_rect(painter, rect, LCD_BG, true);
-
-    ui.allocate_new_ui(
-        egui::UiBuilder::new()
-            .max_rect(rect.shrink2(Vec2::new(5.0, 1.0)))
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-
-            if let Some(notice) = status_notice {
-                let dot_rect = ui
-                    .allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover())
-                    .0;
-                ui.painter()
-                    .circle_filled(dot_rect.center(), 3.0, ACCENT_AMBER);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(notice)
-                            .monospace()
-                            .size(8.5)
-                            .color(ACCENT_AMBER),
-                    )
-                    .truncate(),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::draw_lcd_pill(ui, "×", false)
-                        .on_hover_text("Dismiss notice")
-                        .clicked()
-                    {
-                        actions.dismiss_notice = true;
-                    }
-                });
-                return;
-            }
-
-            match spotify_state {
-                SpotifyConnectionState::Disconnected => {
-                    let dot_rect = ui
-                        .allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover())
-                        .0;
-                    ui.painter()
-                        .circle_filled(dot_rect.center(), 3.0, ACCENT_AMBER);
-                    ui.label(
-                        RichText::new("SPOTIFY: NOT CONNECTED")
-                            .monospace()
-                            .size(8.5)
-                            .color(TEXT_MUTED),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        if theme::draw_lcd_pill(ui, "OPEN FILE", false)
-                            .on_hover_text("Open a local audio file")
-                            .clicked()
-                        {
-                            actions.open_file = true;
-                        }
-                        if theme::draw_primary_pill(ui, "CONNECT SPOTIFY")
-                            .on_hover_text("Open Spotify OAuth PKCE setup")
-                            .clicked()
-                        {
-                            actions.open_settings = true;
-                        }
-                    });
-                }
-                SpotifyConnectionState::Authorizing { auth_url } => {
-                    let dot_rect = ui
-                        .allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover())
-                        .0;
-                    ui.painter()
-                        .circle_filled(dot_rect.center(), 3.0, ACCENT_AMBER);
-                    ui.label(
-                        RichText::new("Waiting for Spotify browser auth...")
-                            .monospace()
-                            .size(8.5)
-                            .color(ACCENT_AMBER),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::draw_lcd_pill(ui, "COPY URL", true).clicked() {
-                            actions.copy_auth_url = Some(auth_url.clone());
-                        }
-                    });
-                }
-                SpotifyConnectionState::Connected {
-                    user_name,
-                    device_name,
-                } => {
-                    let dot_rect = ui
-                        .allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover())
-                        .0;
-                    ui.painter()
-                        .circle_filled(dot_rect.center(), 3.0, LCD_PRIMARY);
-                    let dev = device_name.as_deref().unwrap_or("No active device");
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("SPOTIFY: {user_name} • {dev}"))
-                                .monospace()
-                                .size(8.5)
-                                .color(LCD_PRIMARY),
-                        )
-                        .truncate(),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::draw_lcd_pill(ui, "SYNC", true)
-                            .on_hover_text("Poll active Spotify Connect device")
-                            .clicked()
-                        {
-                            actions.sync_spotify = true;
-                        }
-                    });
-                }
-                SpotifyConnectionState::Error(err) => {
-                    let dot_rect = ui
-                        .allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover())
-                        .0;
-                    ui.painter()
-                        .circle_filled(dot_rect.center(), 3.0, ACCENT_AMBER);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(err).monospace().size(8.5).color(ACCENT_AMBER),
-                        )
-                        .truncate(),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::draw_lcd_pill(ui, "CFG", true).clicked() {
-                            actions.open_settings = true;
-                        }
-                    });
-                }
-            }
-        },
-    );
-}
-
-fn render_top_bar(
-    ui: &mut Ui,
-    layout: &mut LayoutState,
-    status: PlaybackStatus,
-    actions: &mut DeckActions,
-) {
-    let available_width = ui.available_width();
-    let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(available_width, 20.0), Sense::hover());
-
-    if ui.is_rect_visible(bar_rect) {
-        theme::paint_beveled_rect(ui.painter(), bar_rect, DARK_BEVEL, true);
-
-        let led_color = match status {
-            PlaybackStatus::Playing => LCD_PRIMARY,
-            PlaybackStatus::Paused => ACCENT_AMBER,
-            PlaybackStatus::Stopped => Color32::from_rgb(0x4E, 0x54, 0x60),
-        };
-        let led_center = Pos2::new(bar_rect.left() + 10.0, bar_rect.center().y);
-        ui.painter().circle_filled(led_center, 3.5, led_color);
-
-        ui.painter().text(
-            Pos2::new(bar_rect.left() + 20.0, bar_rect.center().y),
-            Align2::LEFT_CENTER,
-            "AMPBEAR",
-            FontId::monospace(10.5),
-            ACCENT_AMBER,
-        );
-    }
-
-    let toggles_rect = Rect::from_min_max(
-        Pos2::new(bar_rect.right() - 240.0, bar_rect.top() + 2.0),
-        Pos2::new(bar_rect.right() - 3.0, bar_rect.bottom() - 2.0),
-    );
-    ui.allocate_new_ui(
-        egui::UiBuilder::new()
-            .max_rect(toggles_rect)
-            .layout(egui::Layout::right_to_left(egui::Align::Center)),
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            if theme::draw_lcd_pill(ui, "_", layout.mini_mode)
-                .on_hover_text("Toggle WindowShade Mini-Player")
-                .clicked()
-            {
-                actions.toggle_mini = true;
-            }
-            let mode_label = if layout.docked_mode { "DCK" } else { "FLT" };
-            if theme::draw_lcd_pill(ui, mode_label, !layout.docked_mode)
-                .on_hover_text("Toggle Docked (Wayland-safe) vs Floating Viewports")
-                .clicked()
-            {
-                layout.toggle_docked();
-            }
-            if theme::draw_lcd_pill(ui, "CFG", layout.show_settings)
-                .on_hover_text("Toggle Settings & Spotify panel")
-                .clicked()
-            {
-                layout.toggle_cfg();
-            }
-            if theme::draw_lcd_pill(ui, "ART", layout.show_art)
-                .on_hover_text("Toggle Album Art panel")
-                .clicked()
-            {
-                layout.toggle_art();
-            }
-            if theme::draw_lcd_pill(ui, "LIB", layout.show_library)
-                .on_hover_text("Toggle Library panel")
-                .clicked()
-            {
-                layout.toggle_lib();
-            }
-            if theme::draw_lcd_pill(ui, "VIS", layout.show_visualizer)
-                .on_hover_text("Toggle Spectrum Visualizer panel")
-                .clicked()
-            {
-                layout.toggle_vis();
-            }
-        },
-    );
-}
-
-fn render_lcd_panel(
-    ui: &mut Ui,
-    playback: &PlaybackState,
-    marquee_text: &str,
-    marquee_offset: f32,
-) {
-    let available_width = ui.available_width();
-    let (lcd_rect, _) = ui.allocate_exact_size(Vec2::new(available_width, 58.0), Sense::hover());
-
-    if !ui.is_rect_visible(lcd_rect) {
-        return;
-    }
-
-    let painter = ui.painter();
-    theme::paint_beveled_rect(painter, lcd_rect, LCD_BG, true);
-
-    let divider_x = lcd_rect.left() + 108.0;
-    painter.line_segment(
-        [
-            Pos2::new(divider_x, lcd_rect.top() + 7.0),
-            Pos2::new(divider_x, lcd_rect.bottom() - 7.0),
-        ],
-        Stroke::new(1.0_f32, LCD_DIM),
-    );
-
-    let glyph = match playback.status {
-        PlaybackStatus::Playing => "▶",
-        PlaybackStatus::Paused => "❚❚",
-        PlaybackStatus::Stopped => "■",
-    };
-    let glyph_color = match playback.status {
-        PlaybackStatus::Playing => LCD_PRIMARY,
-        PlaybackStatus::Paused => ACCENT_AMBER,
-        PlaybackStatus::Stopped => LCD_DIM,
-    };
-
-    painter.text(
-        Pos2::new(lcd_rect.left() + 10.0, lcd_rect.top() + 16.0),
-        Align2::LEFT_CENTER,
-        glyph,
-        FontId::monospace(10.0),
-        glyph_color,
-    );
-    painter.text(
-        Pos2::new(lcd_rect.left() + 10.0, lcd_rect.top() + 43.0),
-        Align2::LEFT_CENTER,
-        format!("/ {}", playback.formatted_duration()),
-        FontId::monospace(9.5),
-        LCD_PRIMARY.linear_multiply(0.7),
-    );
-    painter.text(
-        Pos2::new(divider_x - 8.0, lcd_rect.top() + 24.0),
-        Align2::RIGHT_CENTER,
-        playback.formatted_elapsed(),
-        FontId::monospace(23.0),
-        LCD_PRIMARY,
-    );
-
-    let marquee_rect = Rect::from_min_max(
-        Pos2::new(divider_x + 8.0, lcd_rect.top() + 7.0),
-        Pos2::new(lcd_rect.right() - 8.0, lcd_rect.top() + 29.0),
-    );
-    let clipped = painter.with_clip_rect(marquee_rect);
-    let font = FontId::monospace(12.0);
-    let galley = clipped.layout_no_wrap(marquee_text.to_string(), font.clone(), LCD_PRIMARY);
-    let text_width = galley.size().x;
-    let avail_w = marquee_rect.width();
-
-    if text_width <= avail_w {
-        clipped.galley(
-            Pos2::new(
-                marquee_rect.left(),
-                marquee_rect.center().y - galley.size().y * 0.5,
-            ),
-            galley,
-            LCD_PRIMARY,
-        );
-    } else {
-        let gap = 36.0;
-        let cycle = text_width + gap;
-        let shift = marquee_offset.rem_euclid(cycle);
-        let y = marquee_rect.center().y - galley.size().y * 0.5;
-        let first_x = marquee_rect.left() - shift;
-        clipped.text(
-            Pos2::new(first_x, y),
-            Align2::LEFT_TOP,
-            marquee_text,
-            font.clone(),
-            LCD_PRIMARY,
-        );
-        clipped.text(
-            Pos2::new(first_x + cycle, y),
-            Align2::LEFT_TOP,
-            marquee_text,
-            font,
-            LCD_PRIMARY,
-        );
-    }
-
-    let pills_rect = Rect::from_min_max(
-        Pos2::new(divider_x + 8.0, lcd_rect.top() + 34.0),
-        Pos2::new(lcd_rect.right() - 8.0, lcd_rect.bottom() - 7.0),
-    );
-    ui.allocate_new_ui(
-        egui::UiBuilder::new()
-            .max_rect(pills_rect)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            if playback.track.bitrate_kbps > 0 {
-                theme::draw_spec_badge(ui, &playback.track.bitrate_label(), ACCENT_AMBER, AMBER_BG);
-            }
-            theme::draw_spec_badge(
-                ui,
-                &playback.track.sample_rate_label(),
-                ACCENT_AMBER,
-                AMBER_BG,
-            );
-            theme::draw_spec_badge(ui, playback.track.channel_label(), LCD_PRIMARY, LCD_PILL_BG);
-            theme::draw_spec_badge(
-                ui,
-                playback.track.source.pill_label(),
-                TEXT_MUTED,
-                DARK_BEVEL,
-            );
-        },
-    );
-}
-
-fn render_seek_bar(ui: &mut Ui, playback: &PlaybackState, actions: &mut DeckActions) {
-    let available_width = ui.available_width();
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(available_width, 14.0), Sense::click_and_drag());
-
-    if (response.clicked() || response.drag_stopped())
-        && let Some(pos) = response.interact_pointer_pos()
-    {
-        let frac = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
-        actions.seek_fraction = Some(frac);
-    }
-
-    if !ui.is_rect_visible(rect) {
-        return;
-    }
-
-    let painter = ui.painter();
-    let trough = rect.shrink2(Vec2::new(0.0, 3.0));
-    theme::paint_beveled_rect(painter, trough, LCD_BG, true);
-
-    let frac = if response.dragged() {
-        response
-            .interact_pointer_pos()
-            .map(|p| ((p.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0))
-            .unwrap_or_else(|| playback.progress_fraction())
-    } else {
-        playback.progress_fraction()
-    };
-
-    let fill_w = (trough.width() - 2.0) * frac;
-    if fill_w > 0.0 {
-        let fill_rect = Rect::from_min_max(
-            Pos2::new(trough.left() + 1.0, trough.top() + 1.0),
-            Pos2::new(trough.left() + 1.0 + fill_w, trough.bottom() - 1.0),
-        );
-        painter.rect_filled(fill_rect, CornerRadius::same(1), LCD_PRIMARY);
-    }
-
-    let thumb_x = trough.left() + trough.width() * frac;
-    let thumb_rect = Rect::from_center_size(
-        Pos2::new(
-            thumb_x.clamp(rect.left() + 5.0, rect.right() - 5.0),
-            rect.center().y,
-        ),
-        Vec2::new(10.0, 12.0),
-    );
-    let thumb_fill = if response.hovered() || response.dragged() {
-        ACCENT_AMBER
-    } else {
-        CHASSIS_RAISED
-    };
-    theme::paint_beveled_rect(painter, thumb_rect, thumb_fill, false);
-}
-
-fn render_controls_row(ui: &mut Ui, playback: &PlaybackState, actions: &mut DeckActions) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        if theme::draw_transport_icon_button(
-            ui,
-            TransportIcon::Prev,
-            "Previous / Restart track",
-            false,
-        )
-        .clicked()
-        {
-            actions.prev_track = true;
-        }
-        if theme::draw_transport_icon_button(
-            ui,
-            TransportIcon::Play,
-            "Play",
-            playback.status == PlaybackStatus::Playing,
-        )
-        .clicked()
-        {
-            actions.play = true;
-        }
-        if theme::draw_transport_icon_button(
-            ui,
-            TransportIcon::Pause,
-            "Pause",
-            playback.status == PlaybackStatus::Paused,
-        )
-        .clicked()
-        {
-            actions.pause = true;
-        }
-        if theme::draw_transport_icon_button(
-            ui,
-            TransportIcon::Stop,
-            "Stop",
-            playback.status == PlaybackStatus::Stopped,
-        )
-        .clicked()
-        {
-            actions.stop = true;
-        }
-        if theme::draw_transport_icon_button(ui, TransportIcon::Next, "Next track", false).clicked()
-        {
-            actions.next_track = true;
-        }
-        if theme::draw_transport_icon_button(ui, TransportIcon::Eject, "Open audio file...", false)
-            .clicked()
-        {
-            actions.open_file = true;
-        }
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            if theme::draw_lcd_pill(ui, playback.repeat.label(), playback.repeat.is_active())
-                .on_hover_text("Cycle repeat mode (Off / All / One)")
-                .clicked()
-            {
-                actions.cycle_repeat = true;
-            }
-            if theme::draw_lcd_pill(ui, "SHF", playback.shuffle)
-                .on_hover_text("Toggle shuffle")
-                .clicked()
-            {
-                actions.toggle_shuffle = true;
-            }
-        });
-    });
-}
-
-fn render_volume_balance_row(ui: &mut Ui, playback: &mut PlaybackState, actions: &mut DeckActions) {
-    let slider_w = ((ui.available_width() - 180.0) * 0.5).clamp(72.0, 140.0);
-
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-
-        ui.label(
-            RichText::new("VOL")
-                .monospace()
-                .size(10.0)
-                .color(TEXT_MUTED),
-        );
-        let vol_resp = theme::draw_winamp_slider(
-            ui,
-            ui.id().with("vol_slider"),
-            &mut playback.volume,
-            0.0..=1.0,
-            false,
-            slider_w,
-        )
-        .on_hover_text("Volume");
-        if vol_resp.changed() {
-            actions.volume_changed = true;
-            actions.settings_changed = true;
-        }
-        if vol_resp.drag_stopped() {
-            actions.settings_committed = true;
-            actions.volume_committed = true;
-        }
-        ui.label(
-            RichText::new(format!("{:3}%", (playback.volume * 100.0).round() as u32))
-                .monospace()
-                .size(10.0)
-                .color(LCD_PRIMARY),
-        );
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-
-            let bal_label = if playback.balance.abs() < 0.02 {
-                "C".to_string()
-            } else if playback.balance < 0.0 {
-                format!("L{}", (playback.balance.abs() * 100.0).round() as u32)
-            } else {
-                format!("R{}", (playback.balance * 100.0).round() as u32)
-            };
-            ui.label(
-                RichText::new(bal_label)
-                    .monospace()
-                    .size(10.0)
-                    .color(ACCENT_AMBER),
-            );
-
-            let bal_resp = theme::draw_winamp_slider(
-                ui,
-                ui.id().with("bal_slider"),
-                &mut playback.balance,
-                -1.0..=1.0,
-                true,
-                slider_w,
-            )
-            .on_hover_text("Balance (double-click to center)");
-            if bal_resp.double_clicked() {
-                playback.balance = 0.0;
-                actions.settings_changed = true;
-                actions.settings_committed = true;
-            } else {
-                if bal_resp.changed() {
-                    actions.settings_changed = true;
-                }
-                if bal_resp.drag_stopped() {
-                    actions.settings_committed = true;
-                }
-            }
-
-            ui.label(
-                RichText::new("BAL")
-                    .monospace()
-                    .size(10.0)
-                    .color(TEXT_MUTED),
-            );
-        });
+            });
     });
 }
 
@@ -751,39 +1015,64 @@ pub fn render_windowshade_bar(
     let available_width = ui.available_width();
     let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(available_width, 28.0), Sense::hover());
     if ui.is_rect_visible(bar_rect) {
-        theme::paint_beveled_rect(ui.painter(), bar_rect, DARK_BEVEL, true);
+        theme::paint_metallic_surface(ui.painter(), bar_rect, STEEL_TOP, STEEL_MID, STEEL_BOT, 4);
     }
 
     ui.allocate_new_ui(
         egui::UiBuilder::new()
-            .max_rect(bar_rect.shrink2(Vec2::new(4.0, 3.0)))
+            .max_rect(bar_rect.shrink2(Vec2::new(6.0, 2.0)))
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
         |ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
-            if theme::draw_transport_icon_button(ui, TransportIcon::Prev, "Previous", false)
+            if theme::draw_chrome_circle_button(ui, TransportIcon::Prev, 18.0, false, false, "Prev")
                 .clicked()
             {
                 actions.prev_track = true;
             }
             if playback.status == PlaybackStatus::Playing {
-                if theme::draw_transport_icon_button(ui, TransportIcon::Pause, "Pause", true)
-                    .clicked()
+                if theme::draw_chrome_circle_button(
+                    ui,
+                    TransportIcon::Pause,
+                    18.0,
+                    false,
+                    true,
+                    "Pause",
+                )
+                .clicked()
                 {
                     actions.pause = true;
                 }
-            } else if theme::draw_transport_icon_button(ui, TransportIcon::Play, "Play", false)
-                .clicked()
+            } else if theme::draw_chrome_circle_button(
+                ui,
+                TransportIcon::Play,
+                20.0,
+                true,
+                false,
+                "Play",
+            )
+            .clicked()
             {
                 actions.play = true;
             }
-            if theme::draw_transport_icon_button(ui, TransportIcon::Stop, "Stop", false).clicked() {
+            if theme::draw_chrome_circle_button(ui, TransportIcon::Stop, 18.0, false, false, "Stop")
+                .clicked()
+            {
                 actions.stop = true;
             }
-            if theme::draw_transport_icon_button(ui, TransportIcon::Next, "Next", false).clicked() {
+            if theme::draw_chrome_circle_button(ui, TransportIcon::Next, 18.0, false, false, "Next")
+                .clicked()
+            {
                 actions.next_track = true;
             }
-            if theme::draw_transport_icon_button(ui, TransportIcon::Eject, "Open file", false)
-                .clicked()
+            if theme::draw_chrome_circle_button(
+                ui,
+                TransportIcon::Eject,
+                18.0,
+                false,
+                false,
+                "Open file",
+            )
+            .clicked()
             {
                 actions.open_file = true;
             }
@@ -793,24 +1082,21 @@ pub fn render_windowshade_bar(
             ui.label(
                 RichText::new(playback.formatted_elapsed())
                     .monospace()
-                    .size(12.0)
-                    .color(LCD_PRIMARY),
+                    .size(11.5)
+                    .color(SEEK_LIME),
             );
             ui.add(
                 egui::Label::new(
                     RichText::new(marquee_text)
                         .monospace()
-                        .size(10.5)
+                        .size(10.0)
                         .color(TEXT_PRIMARY),
                 )
                 .truncate(),
             );
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if theme::draw_lcd_pill(ui, "+", true)
-                    .on_hover_text("Restore full Transport Deck")
-                    .clicked()
-                {
+                if theme::draw_chrome_capsule(ui, "+", true, "Restore full deck").clicked() {
                     actions.toggle_mini = true;
                 }
             });

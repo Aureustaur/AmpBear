@@ -6,8 +6,9 @@ use crate::artwork::ArtCache;
 use crate::config::{self, AppSettings};
 use crate::local_audio;
 use crate::state::{
-    ActiveBackend, LayoutState, LibraryState, LibraryTab, PlaybackState, PlaybackStatus,
-    PlayerCommand, PlayerEvent, RepeatMode, SpotifyConnectionState, TrackMetadata, TrackSource,
+    ActiveBackend, ConfigTab, EqState, LayoutState, LibraryState, LibraryTab, PlaybackState,
+    PlaybackStatus, PlayerCommand, PlayerEvent, RepeatMode, SpotifyConnectionState, TrackMetadata,
+    TrackSource,
 };
 use crate::theme;
 use crate::ui::art;
@@ -20,10 +21,53 @@ use crate::worker::WorkerBridge;
 const MARQUEE_SPEED_PX_PER_SEC: f32 = 34.0;
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 
+const WINDOW_MIN_WIDTH: f32 = 580.0;
+const WINDOW_DEFAULT_WIDTH: f32 = 620.0;
+const DECK_BASE_HEIGHT: f32 = 184.0;
+const MINI_HEIGHT: f32 = 42.0;
+const MAX_WINDOW_HEIGHT: f32 = 780.0;
+
+/// Computes the target OS window inner height for the currently open docked modules.
+pub fn desired_docked_height(layout: &LayoutState, has_notice: bool) -> f32 {
+    if layout.mini_mode && layout.docked_mode {
+        return MINI_HEIGHT;
+    }
+
+    let mut height = DECK_BASE_HEIGHT;
+    if has_notice {
+        height += 22.0;
+    }
+
+    if layout.docked_mode {
+        if layout.show_settings {
+            height += 250.0;
+        }
+        if layout.show_visualizer {
+            height += 120.0;
+        }
+        if layout.show_library && layout.show_art {
+            height += 295.0;
+        } else {
+            if layout.show_library {
+                height += 285.0;
+            }
+            if layout.show_art {
+                height += 265.0;
+            }
+        }
+    }
+
+    height.min(MAX_WINDOW_HEIGHT)
+}
+
 pub struct AmpBearApp {
     settings: AppSettings,
     layout: LayoutState,
+    config_tab: ConfigTab,
+    eq: EqState,
     playback: PlaybackState,
+    muted: bool,
+    pre_mute_volume: f32,
     active_backend: ActiveBackend,
     worker: WorkerBridge,
     spotify_state: SpotifyConnectionState,
@@ -39,6 +83,7 @@ pub struct AmpBearApp {
     cached_marquee: String,
     marquee_offset: f32,
     last_frame: Option<Instant>,
+    last_applied_height: f32,
     settings_dirty: bool,
 }
 
@@ -52,13 +97,18 @@ impl AmpBearApp {
         let spotify_client_id_input = settings.resolve_spotify_client_id().unwrap_or_default();
         let available_devices = local_audio::list_output_devices();
 
+        // Start with the Winamp Modern deck + Playlist/Library drawer open (LCD already has live VIS + BEAT).
         let layout = LayoutState {
-            show_visualizer: true,
+            show_visualizer: false,
             show_library: true,
+            show_settings: false,
+            show_art: false,
             docked_mode: settings.docked_fallback,
             ..LayoutState::default()
         };
+        let initial_height = desired_docked_height(&layout, false);
         let playback = PlaybackState::new(initial_track, settings.volume, settings.balance);
+        let pre_mute_volume = settings.volume.max(0.25);
         let worker = WorkerBridge::spawn(cc.egui_ctx.clone());
 
         if let Some(client_id) = settings.resolve_spotify_client_id() {
@@ -77,7 +127,11 @@ impl AmpBearApp {
         Self {
             settings,
             layout,
+            config_tab: ConfigTab::Spotify,
+            eq: EqState::default(),
             playback,
+            muted: false,
+            pre_mute_volume,
             active_backend: ActiveBackend::Demo,
             worker,
             spotify_state: SpotifyConnectionState::Disconnected,
@@ -93,7 +147,33 @@ impl AmpBearApp {
             cached_marquee,
             marquee_offset: 0.0,
             last_frame: None,
+            last_applied_height: initial_height,
             settings_dirty: false,
+        }
+    }
+
+    fn effective_local_volume(&self) -> f32 {
+        if self.muted {
+            0.0
+        } else {
+            (self.playback.volume * self.eq.preamp_gain()).clamp(0.0, 1.0)
+        }
+    }
+
+    fn sync_window_height(&mut self, ctx: &egui::Context) {
+        let target_h = desired_docked_height(&self.layout, self.status_notice.is_some());
+        if (target_h - self.last_applied_height).abs() > 1.0 {
+            let current_w = ctx
+                .input(|i| i.screen_rect().width())
+                .clamp(WINDOW_MIN_WIDTH, 1400.0);
+            let width = if current_w.is_finite() && current_w >= WINDOW_MIN_WIDTH {
+                current_w
+            } else {
+                WINDOW_DEFAULT_WIDTH
+            };
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(width, target_h)));
+            self.last_applied_height = target_h;
+            ctx.request_repaint();
         }
     }
 
@@ -318,9 +398,7 @@ impl AmpBearApp {
                 .clone();
                 self.play_track(track);
             }
-            RepeatMode::All => {
-                self.next_local_track();
-            }
+            RepeatMode::All => self.next_local_track(),
             RepeatMode::Off => {
                 if self.current_local_idx + 1 < self.library.local_tracks.len() {
                     self.next_local_track();
@@ -354,13 +432,11 @@ impl AmpBearApp {
                 self.worker.send(PlayerCommand::PlayLocalTrack {
                     path: path.clone(),
                     track: Box::new(track),
-                    volume: self.playback.volume,
+                    volume: self.effective_local_volume(),
                     device: self.settings.audio_output_device.clone(),
                 });
             }
-            TrackSource::Demo => {
-                self.reset_to_ready();
-            }
+            TrackSource::Demo => self.reset_to_ready(),
         }
     }
 
@@ -438,6 +514,7 @@ impl AmpBearApp {
     fn start_spotify_connect(&mut self) {
         let client_id = self.spotify_client_id_input.trim().to_string();
         if client_id.is_empty() {
+            self.config_tab = ConfigTab::Spotify;
             self.layout.show_settings = true;
             self.status_notice =
                 Some("Paste your Spotify Developer Client ID and click CONNECT".to_string());
@@ -451,10 +528,15 @@ impl AmpBearApp {
     }
 
     fn apply_deck_actions(&mut self, ctx: &egui::Context, actions: DeckActions) {
+        if actions.quit {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
         if actions.dismiss_notice {
             self.status_notice = None;
         }
-        if actions.open_settings {
+        if let Some(tab) = actions.open_config_tab {
+            self.config_tab = tab;
             self.layout.show_settings = true;
         }
         if actions.sync_spotify {
@@ -467,11 +549,37 @@ impl AmpBearApp {
         if actions.open_file {
             self.worker.send(PlayerCommand::BrowseLocalAudioFile);
         }
+        if actions.browse_folder {
+            self.worker.send(PlayerCommand::BrowseLocalFolder);
+        }
+        if actions.rescan_local {
+            self.library.scanning_local = true;
+            self.worker.send(PlayerCommand::ScanLocalFolders(
+                self.settings.local_folders.clone(),
+            ));
+        }
         if actions.toggle_mini {
             self.layout.toggle_mini();
-            if self.layout.docked_mode {
-                let target_h = if self.layout.mini_mode { 48.0 } else { 520.0 };
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(540.0, target_h)));
+        }
+        if actions.toggle_mute {
+            if self.muted {
+                self.muted = false;
+                self.playback.volume = self.pre_mute_volume;
+            } else {
+                self.pre_mute_volume = self.playback.volume.max(0.05);
+                self.muted = true;
+                self.playback.volume = 0.0;
+            }
+            match self.active_backend {
+                ActiveBackend::Local => {
+                    self.worker
+                        .send(PlayerCommand::SetVolume(self.effective_local_volume()));
+                }
+                ActiveBackend::Spotify if self.spotify_state.is_connected() => {
+                    self.worker
+                        .send(PlayerCommand::SetVolume(self.playback.volume));
+                }
+                _ => {}
             }
         }
         if actions.prev_track {
@@ -554,9 +662,12 @@ impl AmpBearApp {
                     .send(PlayerCommand::SetRepeat(self.playback.repeat));
             }
         }
-        if actions.volume_changed && self.active_backend == ActiveBackend::Local {
-            self.worker
-                .send(PlayerCommand::SetVolume(self.playback.volume));
+        if actions.volume_changed {
+            self.muted = self.playback.volume <= 0.001;
+            if self.active_backend == ActiveBackend::Local {
+                self.worker
+                    .send(PlayerCommand::SetVolume(self.effective_local_volume()));
+            }
         }
         if actions.volume_committed && self.active_backend == ActiveBackend::Spotify {
             self.worker
@@ -575,11 +686,15 @@ impl AmpBearApp {
     }
 
     fn apply_settings_actions(&mut self, sa: settings::SettingsActions) {
-        if sa.settings_changed {
+        if sa.settings_changed || sa.balance_changed {
             self.settings_dirty = true;
         }
-        if sa.settings_committed {
+        if sa.settings_committed || sa.balance_committed {
             self.persist_settings_if_dirty();
+        }
+        if sa.eq_changed && self.active_backend == ActiveBackend::Local {
+            self.worker
+                .send(PlayerCommand::SetVolume(self.effective_local_volume()));
         }
         if sa.refresh_devices {
             self.available_devices = local_audio::list_output_devices();
@@ -671,7 +786,7 @@ impl AmpBearApp {
         if self.layout.show_visualizer {
             let id = ViewportId::from_hash_of("ampbear_vis");
             let builder = ViewportBuilder::default()
-                .with_title("AmpBear — Spectrum Visualizer")
+                .with_title("AmpBear — Spectrum Analyzer")
                 .with_app_id("ampbear")
                 .with_inner_size([380.0, 140.0])
                 .with_min_inner_size([260.0, 110.0]);
@@ -685,7 +800,7 @@ impl AmpBearApp {
                     self.layout.show_visualizer = false;
                 }
                 let frame = egui::Frame::central_panel(&ctx.style())
-                    .fill(theme::CHASSIS_BG)
+                    .fill(theme::DRAWER_BG)
                     .inner_margin(egui::Margin::same(6));
                 egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
                     visualizer::render(ui, &self.visualizer, vis_label);
@@ -696,30 +811,31 @@ impl AmpBearApp {
         if self.layout.show_settings {
             let id = ViewportId::from_hash_of("ampbear_cfg");
             let builder = ViewportBuilder::default()
-                .with_title("AmpBear — Settings & Spotify")
+                .with_title("AmpBear — Config / EQ / Spotify")
                 .with_app_id("ampbear")
-                .with_inner_size([460.0, 440.0])
-                .with_min_inner_size([380.0, 320.0]);
+                .with_inner_size([560.0, 260.0])
+                .with_min_inner_size([480.0, 220.0]);
             let mut pending = settings::SettingsActions::default();
             ctx.show_viewport_immediate(id, builder, |ctx, _class| {
                 if ctx.input(|i| i.viewport().close_requested()) {
                     self.layout.show_settings = false;
                 }
                 let frame = egui::Frame::central_panel(&ctx.style())
-                    .fill(theme::CHASSIS_BG)
+                    .fill(theme::DRAWER_BG)
                     .inner_margin(egui::Margin::same(6));
                 egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        pending = settings::render(
-                            ui,
-                            &mut self.settings,
-                            &mut self.layout,
-                            &self.spotify_state,
-                            &mut self.spotify_client_id_input,
-                            &self.available_devices,
-                            &mut self.new_folder_input,
-                        );
-                    });
+                    pending = settings::render(
+                        ui,
+                        &mut self.config_tab,
+                        &mut self.eq,
+                        &mut self.playback.balance,
+                        &mut self.settings,
+                        &mut self.layout,
+                        &self.spotify_state,
+                        &mut self.spotify_client_id_input,
+                        &self.available_devices,
+                        &mut self.new_folder_input,
+                    );
                 });
             });
             self.apply_settings_actions(pending);
@@ -728,9 +844,9 @@ impl AmpBearApp {
         if self.layout.show_library {
             let id = ViewportId::from_hash_of("ampbear_lib");
             let builder = ViewportBuilder::default()
-                .with_title("AmpBear — Library")
+                .with_title("AmpBear — Playlist & Library")
                 .with_app_id("ampbear")
-                .with_inner_size([480.0, 360.0])
+                .with_inner_size([520.0, 340.0])
                 .with_min_inner_size([360.0, 220.0]);
             let mut lib_pending = library::LibraryActions::default();
             ctx.show_viewport_immediate(id, builder, |ctx, _class| {
@@ -738,7 +854,7 @@ impl AmpBearApp {
                     self.layout.show_library = false;
                 }
                 let frame = egui::Frame::central_panel(&ctx.style())
-                    .fill(theme::CHASSIS_BG)
+                    .fill(theme::DRAWER_BG)
                     .inner_margin(egui::Margin::same(6));
                 egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
                     lib_pending = library::render(
@@ -765,7 +881,7 @@ impl AmpBearApp {
                     self.layout.show_art = false;
                 }
                 let frame = egui::Frame::central_panel(&ctx.style())
-                    .fill(theme::CHASSIS_BG)
+                    .fill(theme::DRAWER_BG)
                     .inner_margin(egui::Margin::same(6));
                 egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
                     art_pending = art::render(
@@ -789,7 +905,7 @@ impl AmpBearApp {
             let builder = ViewportBuilder::default()
                 .with_title("AmpBear — Mini")
                 .with_app_id("ampbear")
-                .with_inner_size([500.0, 44.0])
+                .with_inner_size([560.0, 42.0])
                 .with_min_inner_size([380.0, 40.0]);
             let mut mini_actions = DeckActions::default();
             ctx.show_viewport_immediate(id, builder, |ctx, _class| {
@@ -797,7 +913,7 @@ impl AmpBearApp {
                     self.layout.mini_mode = false;
                 }
                 let frame = egui::Frame::central_panel(&ctx.style())
-                    .fill(theme::CHASSIS_BG)
+                    .fill(theme::STEEL_MID)
                     .inner_margin(egui::Margin::same(4));
                 egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
                     transport::render_windowshade_bar(
@@ -863,10 +979,9 @@ impl eframe::App for AmpBearApp {
             ctx.request_repaint_after(FRAME_INTERVAL);
         }
 
-        // Fixed top Transport Deck — never scrolls away or clips.
         let deck_frame = egui::Frame::new()
-            .fill(theme::CHASSIS_BG)
-            .inner_margin(egui::Margin::same(8));
+            .fill(theme::STEEL_BOT)
+            .inner_margin(egui::Margin::same(4));
         let mut actions = egui::TopBottomPanel::top("ampbear_deck")
             .frame(deck_frame)
             .show_separator_line(false)
@@ -875,6 +990,7 @@ impl eframe::App for AmpBearApp {
                     ui,
                     &mut self.layout,
                     &mut self.playback,
+                    self.muted,
                     &self.spotify_state,
                     self.status_notice.as_deref(),
                     &self.visualizer,
@@ -884,14 +1000,13 @@ impl eframe::App for AmpBearApp {
             })
             .inner;
 
-        // Scrollable lower dock for CFG, VIS, LIB, ART.
         let dock_frame = egui::Frame::central_panel(&ctx.style())
-            .fill(theme::CHASSIS_BG)
+            .fill(theme::STEEL_BOT)
             .inner_margin(egui::Margin {
                 left: 8,
                 right: 8,
                 top: 0,
-                bottom: 8,
+                bottom: 6,
             });
         egui::CentralPanel::default()
             .frame(dock_frame)
@@ -899,7 +1014,9 @@ impl eframe::App for AmpBearApp {
                 transport::render_docked_modules(
                     ui,
                     &mut self.layout,
-                    &self.playback,
+                    &mut self.config_tab,
+                    &mut self.eq,
+                    &mut self.playback,
                     &mut self.settings,
                     &mut self.library,
                     &mut self.art_cache,
@@ -914,6 +1031,7 @@ impl eframe::App for AmpBearApp {
 
         self.apply_deck_actions(ctx, actions);
         self.render_floating_viewports(ctx);
+        self.sync_window_height(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -924,7 +1042,7 @@ impl eframe::App for AmpBearApp {
 fn ready_track() -> TrackMetadata {
     TrackMetadata {
         title: "Open File (⏏), Drop Audio, or Connect Spotify".to_string(),
-        artist: "Ready".to_string(),
+        artist: "AMPBEAR READY".to_string(),
         album: String::new(),
         duration_ms: 0,
         bitrate_kbps: 0,
@@ -934,5 +1052,31 @@ fn ready_track() -> TrackMetadata {
         art_key: None,
         external_url: None,
         artist_id: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desired_docked_height_tracks_open_modules() {
+        let mut layout = LayoutState::default();
+        assert_eq!(desired_docked_height(&layout, false), DECK_BASE_HEIGHT);
+        assert_eq!(
+            desired_docked_height(&layout, true),
+            DECK_BASE_HEIGHT + 22.0
+        );
+
+        layout.show_settings = true;
+        assert!(desired_docked_height(&layout, false) > DECK_BASE_HEIGHT);
+
+        layout.show_library = true;
+        layout.show_art = true;
+        layout.show_visualizer = true;
+        assert!(desired_docked_height(&layout, true) <= MAX_WINDOW_HEIGHT);
+
+        layout.mini_mode = true;
+        assert_eq!(desired_docked_height(&layout, false), MINI_HEIGHT);
     }
 }
