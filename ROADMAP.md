@@ -20,10 +20,10 @@ Baseline: `v0.1.0`
 - [x] Build compact Mini-Player (WindowShade bar with 6-bar mini meter)
 
 ## Phase 4: Tabbed Library, Art, Drill-Downs & Context Menus
-- [ ] Tabbed Library: Playlists, Daily Mixes, Radio, Local
-- [ ] LRU album art cache (embedded + pop-out window)
-- [ ] Artist/Track drill-down panel & right-click context menu
+- [x] Tabbed Library: Playlists, Daily Mixes, Radio, Local with search & sort
+- [x] Bounded LRU album art cache (embedded local covers + Spotify CDN + pop-out window)
+- [x] Artist/Track drill-down bar & right-click context menus (play, like/unlike, share link, add to playlist, start radio)
 
 ## Phase 5: Local Library & Settings Panel
-- [ ] Recursive directory scanner (`walkdir`), tag extraction (`lofty`), local playback (`symphonia` + `rodio`)
-- [ ] Extend Settings window with audio output device picker and local media folder management
+- [x] Recursive directory scanner (`walkdir`), tag/cover extraction (`lofty`), local playback (`symphonia` + `rodio`) with live 20-band spectrum tap
+- [x] Full Settings window: Spotify PKCE, audio output device picker, local media folders, bitrate, crossfade, gapless, layout mode, Canvas flag

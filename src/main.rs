@@ -1,5 +1,7 @@
 mod app;
+mod artwork;
 mod config;
+mod local_audio;
 mod spotify;
 mod state;
 mod theme;

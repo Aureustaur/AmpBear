@@ -2,14 +2,16 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rspotify::model::{AdditionalType, PlayableItem, RepeatState};
+use rspotify::model::{
+    AdditionalType, ArtistId, FullTrack, PlayableId, PlayableItem, PlaylistId, RepeatState, TrackId,
+};
 use rspotify::prelude::*;
 use rspotify::{AuthCodePkceSpotify, Config, Credentials, OAuth};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use url::Url;
 
-use crate::state::{PlaybackStatus, RepeatMode, TrackMetadata, TrackSource};
+use crate::state::{PlaybackStatus, PlaylistSummary, RepeatMode, TrackMetadata, TrackSource};
 
 /// Loopback OAuth redirect URI required in the Spotify Developer Dashboard.
 pub const REDIRECT_URI: &str = "http://127.0.0.1:8888/callback";
@@ -30,7 +32,7 @@ pub struct SyncedPlayback {
     pub device_name: Option<String>,
 }
 
-/// Spotify Web API scopes required for Connect control and upcoming library tabs.
+/// Spotify Web API scopes required for Connect control and library features.
 pub fn required_scopes() -> HashSet<String> {
     [
         "user-read-playback-state",
@@ -38,6 +40,8 @@ pub fn required_scopes() -> HashSet<String> {
         "user-read-currently-playing",
         "playlist-read-private",
         "playlist-read-collaborative",
+        "playlist-modify-public",
+        "playlist-modify-private",
         "user-library-read",
         "user-library-modify",
         "user-top-read",
@@ -217,6 +221,7 @@ where
 
     let code_result = parse_oauth_callback_request(first_line, Some(&expected_state));
 
+    let err_html;
     let (status_line, body) = match &code_result {
         Ok(_) => (
             "HTTP/1.1 200 OK",
@@ -224,13 +229,13 @@ where
              <h2>AmpBear Connected</h2><p>Spotify authorization succeeded. You can close this tab.</p>\
              </body></html>",
         ),
-        Err(err) => (
-            "HTTP/1.1 400 Bad Request",
-            &*format!(
+        Err(err) => {
+            err_html = format!(
                 "<html><body style='background:#050705;color:#FFB800;font-family:monospace;padding:24px;'>\
                  <h2>Authorization Failed</h2><p>{err}</p></body></html>"
-            ),
-        ),
+            );
+            ("HTTP/1.1 400 Bad Request", err_html.as_str())
+        }
     };
 
     let response = format!(
@@ -256,6 +261,39 @@ where
     Ok((spotify, user_name))
 }
 
+fn full_track_to_metadata(track: FullTrack) -> TrackMetadata {
+    let artists = track
+        .artists
+        .iter()
+        .map(|a| a.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let artist_id = track
+        .artists
+        .first()
+        .and_then(|a| a.id.as_ref().map(|id| id.id().to_string()));
+    let id = track
+        .id
+        .map(|tid| tid.id().to_string())
+        .unwrap_or_else(|| track.name.clone());
+    let art_key = track.album.images.first().map(|img| img.url.clone());
+    let external_url = track.external_urls.get("spotify").cloned();
+
+    TrackMetadata {
+        title: track.name,
+        artist: artists,
+        album: track.album.name,
+        duration_ms: track.duration.num_milliseconds().max(0) as u64,
+        bitrate_kbps: 320,
+        sample_rate_hz: 44_100,
+        channels: 2,
+        source: TrackSource::Spotify(id),
+        art_key,
+        external_url,
+        artist_id,
+    }
+}
+
 /// Polls the currently active Spotify Connect playback state.
 pub async fn poll_playback(
     spotify: &AuthCodePkceSpotify,
@@ -269,38 +307,25 @@ pub async fn poll_playback(
     let Some(ctx) = context else {
         return Ok(None);
     };
-
     let Some(item) = ctx.item else {
         return Ok(None);
     };
 
-    let (title, artist, album, duration_ms, source) = match item {
-        PlayableItem::Track(track) => {
-            let artists = track
-                .artists
-                .iter()
-                .map(|a| a.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let id = track
-                .id
-                .map(|tid| tid.id().to_string())
-                .unwrap_or_else(|| track.name.clone());
-            (
-                track.name,
-                artists,
-                track.album.name,
-                track.duration.num_milliseconds().max(0) as u64,
-                TrackSource::Spotify(id),
-            )
-        }
-        PlayableItem::Episode(ep) => (
-            ep.name,
-            ep.show.name,
-            ep.show.publisher,
-            ep.duration.num_milliseconds().max(0) as u64,
-            TrackSource::Spotify(ep.id.id().to_string()),
-        ),
+    let track = match item {
+        PlayableItem::Track(t) => full_track_to_metadata(t),
+        PlayableItem::Episode(ep) => TrackMetadata {
+            title: ep.name,
+            artist: ep.show.name,
+            album: ep.show.publisher,
+            duration_ms: ep.duration.num_milliseconds().max(0) as u64,
+            bitrate_kbps: 320,
+            sample_rate_hz: 44_100,
+            channels: 2,
+            source: TrackSource::Spotify(ep.id.id().to_string()),
+            art_key: ep.images.first().map(|img| img.url.clone()),
+            external_url: ep.external_urls.get("spotify").cloned(),
+            artist_id: None,
+        },
     };
 
     let status = if ctx.is_playing {
@@ -327,16 +352,7 @@ pub async fn poll_playback(
     let device_name = Some(ctx.device.name);
 
     Ok(Some(SyncedPlayback {
-        track: TrackMetadata {
-            title,
-            artist,
-            album,
-            duration_ms,
-            bitrate_kbps: 320,
-            sample_rate_hz: 44_100,
-            channels: 2,
-            source,
-        },
+        track,
         status,
         position_ms,
         shuffle: ctx.shuffle_state,
@@ -344,6 +360,170 @@ pub async fn poll_playback(
         volume,
         device_name,
     }))
+}
+
+pub async fn fetch_user_playlists(
+    spotify: &AuthCodePkceSpotify,
+) -> Result<Vec<PlaylistSummary>, String> {
+    let page = spotify
+        .current_user_playlists_manual(Some(50), None)
+        .await
+        .map_err(|e| format_spotify_error(&e.to_string()))?;
+
+    Ok(page
+        .items
+        .into_iter()
+        .map(|pl| PlaylistSummary {
+            id: pl.id.id().to_string(),
+            name: pl.name,
+            owner: pl
+                .owner
+                .display_name
+                .unwrap_or_else(|| pl.owner.id.to_string()),
+            track_count: pl.tracks.total,
+            image_url: pl.images.first().map(|img| img.url.clone()),
+            external_url: pl.external_urls.get("spotify").cloned(),
+        })
+        .collect())
+}
+
+pub async fn fetch_playlist_tracks(
+    spotify: &AuthCodePkceSpotify,
+    playlist_id: &str,
+) -> Result<Vec<TrackMetadata>, String> {
+    let pid =
+        PlaylistId::from_id_or_uri(playlist_id).map_err(|e| format!("Invalid playlist ID: {e}"))?;
+    let page = spotify
+        .playlist_items_manual(pid, None, None, Some(100), None)
+        .await
+        .map_err(|e| format_spotify_error(&e.to_string()))?;
+
+    Ok(page
+        .items
+        .into_iter()
+        .filter_map(|item| match item.track {
+            Some(PlayableItem::Track(t)) => Some(full_track_to_metadata(t)),
+            _ => None,
+        })
+        .collect())
+}
+
+/// Builds a Daily Mix-style feed from the user's top and recently saved tracks.
+pub async fn fetch_daily_mixes(
+    spotify: &AuthCodePkceSpotify,
+) -> Result<Vec<TrackMetadata>, String> {
+    let mut seen = HashSet::new();
+    let mut tracks = Vec::new();
+
+    if let Ok(top) = spotify
+        .current_user_top_tracks_manual(None, Some(25), None)
+        .await
+    {
+        for t in top.items {
+            let meta = full_track_to_metadata(t);
+            if let TrackSource::Spotify(ref id) = meta.source
+                && seen.insert(id.clone())
+            {
+                tracks.push(meta);
+            }
+        }
+    }
+
+    if let Ok(saved) = spotify
+        .current_user_saved_tracks_manual(None, Some(25), None)
+        .await
+    {
+        for s in saved.items {
+            let meta = full_track_to_metadata(s.track);
+            if let TrackSource::Spotify(ref id) = meta.source
+                && seen.insert(id.clone())
+            {
+                tracks.push(meta);
+            }
+        }
+    }
+
+    Ok(tracks)
+}
+
+/// Builds a track/artist radio queue using the artist's top tracks or user top tracks.
+pub async fn fetch_radio_tracks(
+    spotify: &AuthCodePkceSpotify,
+    artist_id: Option<&str>,
+) -> Result<Vec<TrackMetadata>, String> {
+    if let Some(raw_aid) = artist_id
+        && let Ok(aid) = ArtistId::from_id_or_uri(raw_aid)
+        && let Ok(top) = spotify.artist_top_tracks(aid, None).await
+    {
+        return Ok(top.into_iter().map(full_track_to_metadata).collect());
+    }
+
+    let fallback = spotify
+        .current_user_top_tracks_manual(None, Some(25), None)
+        .await
+        .map_err(|e| format_spotify_error(&e.to_string()))?;
+    Ok(fallback
+        .items
+        .into_iter()
+        .map(full_track_to_metadata)
+        .collect())
+}
+
+pub async fn play_track(spotify: &AuthCodePkceSpotify, track_id: &str) -> Result<(), String> {
+    let tid = TrackId::from_id_or_uri(track_id).map_err(|e| format!("Invalid track ID: {e}"))?;
+    spotify
+        .start_uris_playback([PlayableId::Track(tid)], None, None, None)
+        .await
+        .map_err(|e| format_spotify_error(&e.to_string()))
+}
+
+pub async fn set_track_liked(
+    spotify: &AuthCodePkceSpotify,
+    track_id: &str,
+    liked: bool,
+) -> Result<(), String> {
+    let tid = TrackId::from_id_or_uri(track_id).map_err(|e| format!("Invalid track ID: {e}"))?;
+    if liked {
+        spotify
+            .current_user_saved_tracks_add([tid])
+            .await
+            .map_err(|e| format_spotify_error(&e.to_string()))
+    } else {
+        spotify
+            .current_user_saved_tracks_delete([tid])
+            .await
+            .map_err(|e| format_spotify_error(&e.to_string()))
+    }
+}
+
+pub async fn add_track_to_playlist(
+    spotify: &AuthCodePkceSpotify,
+    playlist_id: &str,
+    track_id: &str,
+) -> Result<(), String> {
+    let pid =
+        PlaylistId::from_id_or_uri(playlist_id).map_err(|e| format!("Invalid playlist ID: {e}"))?;
+    let tid = TrackId::from_id_or_uri(track_id).map_err(|e| format!("Invalid track ID: {e}"))?;
+    spotify
+        .playlist_add_items(pid, [PlayableId::Track(tid)], None)
+        .await
+        .map(|_| ())
+        .map_err(|e| format_spotify_error(&e.to_string()))
+}
+
+pub async fn fetch_image_bytes(http: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
+    let resp = http
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("Cover download failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Cover download HTTP {}", resp.status()));
+    }
+    resp.bytes()
+        .await
+        .map(|b| b.to_vec())
+        .map_err(|e| format!("Cover body read failed: {e}"))
 }
 
 pub async fn play(spotify: &AuthCodePkceSpotify) -> Result<(), String> {

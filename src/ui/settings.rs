@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use egui::{RichText, Ui};
 
 use crate::config::{self, AppSettings, MAX_CROSSFADE_MS};
@@ -11,17 +13,22 @@ pub struct SettingsActions {
     pub connect_spotify: bool,
     pub disconnect_spotify: bool,
     pub sync_spotify: bool,
+    pub refresh_devices: bool,
+    pub audio_device_changed: bool,
+    pub rescan_local: bool,
     pub settings_changed: bool,
     pub settings_committed: bool,
 }
 
-/// Renders the compact Winamp-styled Settings & Spotify Connect panel.
+/// Renders the compact Winamp-styled Settings, Spotify Connect & Local Audio panel.
 pub fn render(
     ui: &mut Ui,
     settings: &mut AppSettings,
     layout: &mut LayoutState,
     spotify_state: &SpotifyConnectionState,
     client_id_input: &mut String,
+    available_devices: &[String],
+    new_folder_input: &mut String,
 ) -> SettingsActions {
     let mut actions = SettingsActions::default();
 
@@ -40,7 +47,6 @@ pub fn render(
         );
         ui.add_space(3.0);
 
-        // Connection status badge.
         let (status_text, status_color) = match spotify_state {
             SpotifyConnectionState::Disconnected => ("DISCONNECTED".to_string(), TEXT_MUTED),
             SpotifyConnectionState::Authorizing { .. } => {
@@ -140,12 +146,114 @@ pub fn render(
             }
         });
 
-        ui.add_space(8.0);
+        ui.add_space(6.0);
         ui.separator();
         ui.add_space(4.0);
 
         ui.label(
-            RichText::new("WINDOW LAYOUT & AUDIO")
+            RichText::new("LOCAL AUDIO & OUTPUT DEVICE")
+                .monospace()
+                .size(10.0)
+                .color(ACCENT_AMBER),
+        );
+        ui.add_space(3.0);
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("DEVICE")
+                    .monospace()
+                    .size(9.5)
+                    .color(TEXT_MUTED),
+            );
+            let current_label = settings
+                .audio_output_device
+                .as_deref()
+                .unwrap_or("System Default");
+            egui::ComboBox::from_id_salt("ampbear_audio_device")
+                .selected_text(RichText::new(current_label).monospace().size(9.0))
+                .width(190.0)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(settings.audio_output_device.is_none(), "System Default")
+                        .clicked()
+                    {
+                        settings.audio_output_device = None;
+                        actions.audio_device_changed = true;
+                        actions.settings_changed = true;
+                        actions.settings_committed = true;
+                    }
+                    for dev in available_devices {
+                        let selected =
+                            settings.audio_output_device.as_deref() == Some(dev.as_str());
+                        if ui.selectable_label(selected, dev).clicked() {
+                            settings.audio_output_device = Some(dev.clone());
+                            actions.audio_device_changed = true;
+                            actions.settings_changed = true;
+                            actions.settings_committed = true;
+                        }
+                    }
+                });
+            if theme::draw_lcd_pill(ui, "REFRESH", false).clicked() {
+                actions.refresh_devices = true;
+            }
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(new_folder_input)
+                    .hint_text("/path/to/music")
+                    .desired_width(185.0)
+                    .font(egui::FontId::monospace(9.5)),
+            );
+            if theme::draw_lcd_pill(ui, "ADD", true).clicked() {
+                let trimmed = new_folder_input.trim();
+                if !trimmed.is_empty() {
+                    let path = PathBuf::from(trimmed);
+                    if !settings.local_folders.contains(&path) {
+                        settings.local_folders.push(path);
+                        actions.settings_changed = true;
+                        actions.settings_committed = true;
+                        actions.rescan_local = true;
+                    }
+                    new_folder_input.clear();
+                }
+            }
+            if theme::draw_lcd_pill(ui, "RESCAN", false).clicked() {
+                actions.rescan_local = true;
+            }
+        });
+
+        let mut remove_idx: Option<usize> = None;
+        for (idx, folder) in settings.local_folders.iter().enumerate() {
+            ui.horizontal(|ui| {
+                if theme::draw_lcd_pill(ui, "X", false).clicked() {
+                    remove_idx = Some(idx);
+                }
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(folder.display().to_string())
+                            .monospace()
+                            .size(8.5)
+                            .color(TEXT_PRIMARY),
+                    )
+                    .truncate(),
+                );
+            });
+        }
+        if let Some(idx) = remove_idx {
+            settings.local_folders.remove(idx);
+            actions.settings_changed = true;
+            actions.settings_committed = true;
+            actions.rescan_local = true;
+        }
+
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(4.0);
+
+        ui.label(
+            RichText::new("WINDOW LAYOUT & PLAYBACK")
                 .monospace()
                 .size(10.0)
                 .color(ACCENT_AMBER),

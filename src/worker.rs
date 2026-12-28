@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Duration;
@@ -5,11 +6,17 @@ use std::time::Duration;
 use rspotify::AuthCodePkceSpotify;
 use tokio::sync::mpsc as tokio_mpsc;
 
+use crate::artwork;
 use crate::config;
+use crate::local_audio::{self, LocalAudioEngine};
 use crate::spotify;
-use crate::state::{PlayerCommand, PlayerEvent, SpotifyConnectionState};
+use crate::state::{
+    ActiveBackend, PlaybackStatus, PlayerCommand, PlayerEvent, SpotifyConnectionState,
+    TrackMetadata,
+};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(1500);
+const LOCAL_TICK_INTERVAL: Duration = Duration::from_millis(100);
 const POST_COMMAND_POLL_DELAY: Duration = Duration::from_millis(220);
 
 /// Non-blocking bridge between the `egui` UI thread and the dedicated `tokio` worker.
@@ -120,6 +127,27 @@ async fn poll_and_emit(
     }
 }
 
+async fn refresh_spotify_library(
+    spotify_client: &AuthCodePkceSpotify,
+    evt_tx: &Sender<PlayerEvent>,
+    egui_ctx: &egui::Context,
+) {
+    let playlists = spotify::fetch_user_playlists(spotify_client)
+        .await
+        .unwrap_or_default();
+    let daily_mixes = spotify::fetch_daily_mixes(spotify_client)
+        .await
+        .unwrap_or_default();
+    emit(
+        evt_tx,
+        egui_ctx,
+        PlayerEvent::SpotifyLibraryLoaded {
+            playlists,
+            daily_mixes,
+        },
+    );
+}
+
 async fn worker_loop(
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<PlayerCommand>,
     evt_tx: Sender<PlayerEvent>,
@@ -128,8 +156,15 @@ async fn worker_loop(
     let mut spotify_client: Option<AuthCodePkceSpotify> = None;
     let mut user_name = String::new();
     let mut last_device: Option<String> = None;
+    let mut active_backend = ActiveBackend::Demo;
+    let mut current_local_track: Option<TrackMetadata> = None;
+    let local_engine = LocalAudioEngine::new();
+    let http = reqwest::Client::new();
+
     let mut poll_interval = tokio::time::interval(POLL_INTERVAL);
     poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut local_tick = tokio::time::interval(LOCAL_TICK_INTERVAL);
+    local_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
@@ -150,6 +185,9 @@ async fn worker_loop(
                             Ok(Some((client, name))) => {
                                 user_name = name.clone();
                                 last_device = None;
+                                if active_backend == ActiveBackend::Demo {
+                                    active_backend = ActiveBackend::Spotify;
+                                }
                                 emit(
                                     &evt_tx,
                                     &egui_ctx,
@@ -161,6 +199,7 @@ async fn worker_loop(
                                     ),
                                 );
                                 poll_and_emit(&client, &user_name, &mut last_device, &evt_tx, &egui_ctx).await;
+                                refresh_spotify_library(&client, &evt_tx, &egui_ctx).await;
                                 spotify_client = Some(client);
                             }
                             Ok(None) => {}
@@ -193,6 +232,7 @@ async fn worker_loop(
                             Ok((client, name)) => {
                                 user_name = name.clone();
                                 last_device = None;
+                                active_backend = ActiveBackend::Spotify;
                                 emit(
                                     &evt_tx,
                                     &egui_ctx,
@@ -209,6 +249,7 @@ async fn worker_loop(
                                     PlayerEvent::Notice(format!("Connected to Spotify as {user_name}")),
                                 );
                                 poll_and_emit(&client, &user_name, &mut last_device, &evt_tx, &egui_ctx).await;
+                                refresh_spotify_library(&client, &evt_tx, &egui_ctx).await;
                                 spotify_client = Some(client);
                             }
                             Err(err) => {
@@ -227,6 +268,9 @@ async fn worker_loop(
                         spotify_client = None;
                         user_name.clear();
                         last_device = None;
+                        if active_backend == ActiveBackend::Spotify {
+                            active_backend = ActiveBackend::Demo;
+                        }
                         if let Ok(cache_path) = config::token_cache_path() {
                             let _ = spotify::clear_token_cache(&cache_path);
                         }
@@ -246,6 +290,160 @@ async fn worker_loop(
                             poll_and_emit(client, &user_name, &mut last_device, &evt_tx, &egui_ctx).await;
                         }
                     }
+                    PlayerCommand::RefreshSpotifyLibrary => {
+                        if let Some(ref client) = spotify_client {
+                            refresh_spotify_library(client, &evt_tx, &egui_ctx).await;
+                        }
+                    }
+                    PlayerCommand::LoadPlaylistTracks { playlist_id } => {
+                        if let Some(ref client) = spotify_client {
+                            match spotify::fetch_playlist_tracks(client, &playlist_id).await {
+                                Ok(tracks) => emit(
+                                    &evt_tx,
+                                    &egui_ctx,
+                                    PlayerEvent::PlaylistTracksLoaded { playlist_id, tracks },
+                                ),
+                                Err(err) => emit(&evt_tx, &egui_ctx, PlayerEvent::Error(err)),
+                            }
+                        }
+                    }
+                    PlayerCommand::PlaySpotifyTrack { track_id } => {
+                        if let Some(ref client) = spotify_client {
+                            local_engine.stop();
+                            current_local_track = None;
+                            active_backend = ActiveBackend::Spotify;
+                            match spotify::play_track(client, &track_id).await {
+                                Ok(()) => {
+                                    tokio::time::sleep(POST_COMMAND_POLL_DELAY).await;
+                                    poll_and_emit(client, &user_name, &mut last_device, &evt_tx, &egui_ctx).await;
+                                }
+                                Err(err) => emit(&evt_tx, &egui_ctx, PlayerEvent::Error(err)),
+                            }
+                        }
+                    }
+                    PlayerCommand::SetTrackLiked { track_id, liked } => {
+                        if let Some(ref client) = spotify_client {
+                            match spotify::set_track_liked(client, &track_id, liked).await {
+                                Ok(()) => emit(
+                                    &evt_tx,
+                                    &egui_ctx,
+                                    PlayerEvent::TrackLikeUpdated { track_id, liked },
+                                ),
+                                Err(err) => emit(&evt_tx, &egui_ctx, PlayerEvent::Error(err)),
+                            }
+                        }
+                    }
+                    PlayerCommand::AddTrackToPlaylist { playlist_id, track_id } => {
+                        if let Some(ref client) = spotify_client {
+                            match spotify::add_track_to_playlist(client, &playlist_id, &track_id).await {
+                                Ok(()) => emit(
+                                    &evt_tx,
+                                    &egui_ctx,
+                                    PlayerEvent::Notice("Added track to playlist".to_string()),
+                                ),
+                                Err(err) => emit(&evt_tx, &egui_ctx, PlayerEvent::Error(err)),
+                            }
+                        }
+                    }
+                    PlayerCommand::StartRadio { artist_id, seed_label } => {
+                        if let Some(ref client) = spotify_client {
+                            match spotify::fetch_radio_tracks(client, artist_id.as_deref()).await {
+                                Ok(tracks) => emit(
+                                    &evt_tx,
+                                    &egui_ctx,
+                                    PlayerEvent::RadioTracksLoaded { seed_label, tracks },
+                                ),
+                                Err(err) => emit(&evt_tx, &egui_ctx, PlayerEvent::Error(err)),
+                            }
+                        }
+                    }
+                    PlayerCommand::FetchAlbumArt { art_key } => {
+                        let evt_tx_art = evt_tx.clone();
+                        let ctx_art = egui_ctx.clone();
+                        let http_art = http.clone();
+                        tokio::spawn(async move {
+                            let bytes_res = if let Some(path_str) = art_key.strip_prefix("local:") {
+                                let p = PathBuf::from(path_str);
+                                tokio::task::spawn_blocking(move || local_audio::extract_embedded_cover(&p))
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .ok_or_else(|| "No embedded artwork".to_string())
+                            } else {
+                                spotify::fetch_image_bytes(&http_art, &art_key).await
+                            };
+
+                            let decoded = match bytes_res {
+                                Ok(bytes) => tokio::task::spawn_blocking(move || {
+                                    artwork::decode_image_to_rgba(&bytes, 512)
+                                })
+                                .await
+                                .map_err(|e| e.to_string())
+                                .and_then(|r| r),
+                                Err(e) => Err(e),
+                            };
+
+                            match decoded {
+                                Ok((width, height, rgba)) => emit(
+                                    &evt_tx_art,
+                                    &ctx_art,
+                                    PlayerEvent::AlbumArtLoaded {
+                                        art_key,
+                                        width,
+                                        height,
+                                        rgba,
+                                    },
+                                ),
+                                Err(_) => emit(
+                                    &evt_tx_art,
+                                    &ctx_art,
+                                    PlayerEvent::AlbumArtFailed { art_key },
+                                ),
+                            }
+                        });
+                    }
+                    PlayerCommand::ScanLocalFolders(folders) => {
+                        let evt_tx_scan = evt_tx.clone();
+                        let ctx_scan = egui_ctx.clone();
+                        tokio::spawn(async move {
+                            let tracks = tokio::task::spawn_blocking(move || {
+                                local_audio::scan_folders(&folders)
+                            })
+                            .await
+                            .unwrap_or_default();
+                            emit(
+                                &evt_tx_scan,
+                                &ctx_scan,
+                                PlayerEvent::LocalLibraryScanned { tracks },
+                            );
+                        });
+                    }
+                    PlayerCommand::PlayLocalTrack {
+                        path,
+                        track,
+                        volume,
+                        device,
+                    } => {
+                        if let Some(ref client) = spotify_client {
+                            let _ = spotify::pause(client).await;
+                        }
+                        active_backend = ActiveBackend::Local;
+                        let track = *track;
+                        current_local_track = Some(track.clone());
+                        local_engine.play_file(path, volume, device);
+                        emit(
+                            &evt_tx,
+                            &egui_ctx,
+                            PlayerEvent::LocalPlaybackUpdated {
+                                track,
+                                status: PlaybackStatus::Playing,
+                                position_ms: 0,
+                            },
+                        );
+                    }
+                    PlayerCommand::SetAudioDevice(device) => {
+                        local_engine.set_device(device);
+                    }
                     PlayerCommand::Play
                     | PlayerCommand::Pause
                     | PlayerCommand::Stop
@@ -255,6 +453,18 @@ async fn worker_loop(
                     | PlayerCommand::SetVolume(_)
                     | PlayerCommand::SetShuffle(_)
                     | PlayerCommand::SetRepeat(_) => {
+                        if active_backend == ActiveBackend::Local {
+                            match cmd {
+                                PlayerCommand::Play => local_engine.play(),
+                                PlayerCommand::Pause => local_engine.pause(),
+                                PlayerCommand::Stop => local_engine.stop(),
+                                PlayerCommand::SeekMs(ms) => local_engine.seek_ms(ms),
+                                PlayerCommand::SetVolume(vol) => local_engine.set_volume(vol),
+                                _ => {}
+                            }
+                            continue;
+                        }
+
                         let Some(ref client) = spotify_client else {
                             continue;
                         };
@@ -275,19 +485,39 @@ async fn worker_loop(
                                 tokio::time::sleep(POST_COMMAND_POLL_DELAY).await;
                                 poll_and_emit(client, &user_name, &mut last_device, &evt_tx, &egui_ctx).await;
                             }
-                            Err(err) => {
-                                emit(&evt_tx, &egui_ctx, PlayerEvent::Error(err));
-                            }
+                            Err(err) => emit(&evt_tx, &egui_ctx, PlayerEvent::Error(err)),
                         }
-                    }
-                    PlayerCommand::ScanLocalFolders(_) | PlayerCommand::LoadTrack(_) => {
-                        // Wired in Phase 5 (local audio library engine).
                     }
                 }
             }
-            _ = poll_interval.tick(), if spotify_client.is_some() => {
+            _ = poll_interval.tick(), if spotify_client.is_some() && active_backend == ActiveBackend::Spotify => {
                 if let Some(ref client) = spotify_client {
                     poll_and_emit(client, &user_name, &mut last_device, &evt_tx, &egui_ctx).await;
+                }
+            }
+            _ = local_tick.tick(), if active_backend == ActiveBackend::Local => {
+                let snap = local_engine.snapshot();
+                if let Some(ref track) = current_local_track {
+                    let status = if snap.is_playing {
+                        PlaybackStatus::Playing
+                    } else if snap.is_paused {
+                        PlaybackStatus::Paused
+                    } else {
+                        PlaybackStatus::Stopped
+                    };
+                    emit(
+                        &evt_tx,
+                        &egui_ctx,
+                        PlayerEvent::LocalPlaybackUpdated {
+                            track: track.clone(),
+                            status,
+                            position_ms: snap.position_ms,
+                        },
+                    );
+                }
+                emit(&evt_tx, &egui_ctx, PlayerEvent::LocalSpectrum(snap.spectrum));
+                if local_engine.take_finished() {
+                    emit(&evt_tx, &egui_ctx, PlayerEvent::LocalTrackFinished);
                 }
             }
         }

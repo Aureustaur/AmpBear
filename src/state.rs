@@ -1,8 +1,8 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 /// Unified backing source for any track playable in AmpBear.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum TrackSource {
     Spotify(String),
     Local(PathBuf),
@@ -17,6 +17,15 @@ impl TrackSource {
             Self::Demo => "DEMO",
         }
     }
+}
+
+/// Active audio playback backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ActiveBackend {
+    #[default]
+    Demo,
+    Spotify,
+    Local,
 }
 
 /// Repeat mode cycling order: Off -> All -> One -> Off.
@@ -80,7 +89,7 @@ impl SpotifyConnectionState {
     }
 }
 
-/// Display metadata for the active track.
+/// Display metadata for the active track or a library row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackMetadata {
     pub title: String,
@@ -91,6 +100,9 @@ pub struct TrackMetadata {
     pub sample_rate_hz: u32,
     pub channels: u8,
     pub source: TrackSource,
+    pub art_key: Option<String>,
+    pub external_url: Option<String>,
+    pub artist_id: Option<String>,
 }
 
 impl TrackMetadata {
@@ -128,6 +140,78 @@ impl TrackMetadata {
             .fold(0xCBF2_9CE4_8422_2325_u64, |acc, b| {
                 (acc ^ u64::from(b)).wrapping_mul(0x0100_0000_01B3)
             })
+    }
+}
+
+/// Summary row for a Spotify playlist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaylistSummary {
+    pub id: String,
+    pub name: String,
+    pub owner: String,
+    pub track_count: u32,
+    pub image_url: Option<String>,
+    pub external_url: Option<String>,
+}
+
+/// Active tab inside the tabbed Library module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LibraryTab {
+    #[default]
+    Playlists,
+    DailyMixes,
+    Radio,
+    Local,
+}
+
+/// Sort column for Library track lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LibrarySort {
+    #[default]
+    Title,
+    Artist,
+    Duration,
+}
+
+/// Client-side state for the tabbed Library browser and drill-down bar.
+#[derive(Debug, Clone)]
+pub struct LibraryState {
+    pub active_tab: LibraryTab,
+    pub search_query: String,
+    pub sort_by: LibrarySort,
+    pub sort_ascending: bool,
+    pub playlists: Vec<PlaylistSummary>,
+    pub selected_playlist_id: Option<String>,
+    pub playlist_tracks: Vec<TrackMetadata>,
+    pub daily_mixes: Vec<TrackMetadata>,
+    pub radio_tracks: Vec<TrackMetadata>,
+    pub radio_seed_label: Option<String>,
+    pub local_tracks: Vec<TrackMetadata>,
+    pub liked_track_ids: HashSet<String>,
+    pub selected_track: Option<TrackMetadata>,
+    pub scanning_local: bool,
+    pub loading_spotify_library: bool,
+}
+
+impl Default for LibraryState {
+    fn default() -> Self {
+        Self {
+            active_tab: LibraryTab::Playlists,
+            search_query: String::new(),
+            sort_by: LibrarySort::Title,
+            sort_ascending: true,
+            playlists: Vec::new(),
+            selected_playlist_id: None,
+            playlist_tracks: Vec::new(),
+            daily_mixes: Vec::new(),
+            radio_tracks: Vec::new(),
+            radio_seed_label: None,
+            local_tracks: Vec::new(),
+            liked_track_ids: HashSet::new(),
+            selected_track: None,
+            scanning_local: false,
+            loading_spotify_library: false,
+        }
     }
 }
 
@@ -302,12 +386,37 @@ pub fn format_mm_ss(ms: u64) -> String {
 
 /// UI → Worker command channel message.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub enum PlayerCommand {
-    RestoreSpotifySession { client_id: String },
-    AuthenticateSpotify { client_id: String },
+    RestoreSpotifySession {
+        client_id: String,
+    },
+    AuthenticateSpotify {
+        client_id: String,
+    },
     DisconnectSpotify,
     PollSpotifyNow,
+    RefreshSpotifyLibrary,
+    LoadPlaylistTracks {
+        playlist_id: String,
+    },
+    PlaySpotifyTrack {
+        track_id: String,
+    },
+    SetTrackLiked {
+        track_id: String,
+        liked: bool,
+    },
+    AddTrackToPlaylist {
+        playlist_id: String,
+        track_id: String,
+    },
+    StartRadio {
+        artist_id: Option<String>,
+        seed_label: String,
+    },
+    FetchAlbumArt {
+        art_key: String,
+    },
     Play,
     Pause,
     Stop,
@@ -318,7 +427,13 @@ pub enum PlayerCommand {
     SetShuffle(bool),
     SetRepeat(RepeatMode),
     ScanLocalFolders(Vec<PathBuf>),
-    LoadTrack(TrackSource),
+    PlayLocalTrack {
+        path: PathBuf,
+        track: Box<TrackMetadata>,
+        volume: f32,
+        device: Option<String>,
+    },
+    SetAudioDevice(Option<String>),
 }
 
 /// Worker → UI event channel message.
@@ -335,6 +450,41 @@ pub enum PlayerEvent {
         device_name: Option<String>,
     },
     SpotifyNoActivePlayback,
+    SpotifyLibraryLoaded {
+        playlists: Vec<PlaylistSummary>,
+        daily_mixes: Vec<TrackMetadata>,
+    },
+    PlaylistTracksLoaded {
+        playlist_id: String,
+        tracks: Vec<TrackMetadata>,
+    },
+    RadioTracksLoaded {
+        seed_label: String,
+        tracks: Vec<TrackMetadata>,
+    },
+    TrackLikeUpdated {
+        track_id: String,
+        liked: bool,
+    },
+    LocalLibraryScanned {
+        tracks: Vec<TrackMetadata>,
+    },
+    LocalPlaybackUpdated {
+        track: TrackMetadata,
+        status: PlaybackStatus,
+        position_ms: u64,
+    },
+    LocalTrackFinished,
+    LocalSpectrum([f32; 20]),
+    AlbumArtLoaded {
+        art_key: String,
+        width: usize,
+        height: usize,
+        rgba: Vec<u8>,
+    },
+    AlbumArtFailed {
+        art_key: String,
+    },
     Notice(String),
     Error(String),
 }
@@ -353,6 +503,9 @@ mod tests {
             sample_rate_hz: 44_100,
             channels: 2,
             source: TrackSource::Demo,
+            art_key: None,
+            external_url: None,
+            artist_id: None,
         }
     }
 
@@ -413,13 +566,11 @@ mod tests {
         assert_eq!(state.status, PlaybackStatus::Stopped);
         assert_eq!(state.position_ms, 0);
 
-        // Repeat One wraps seamlessly.
         state.repeat = RepeatMode::One;
         state.play();
         assert_eq!(state.advance_ms(12_300), AdvanceOutcome::Continue);
         assert_eq!(state.position_ms, 2_300);
 
-        // Repeat All signals track advance.
         state.repeat = RepeatMode::All;
         assert_eq!(
             state.advance_ms(9_000),
@@ -427,7 +578,6 @@ mod tests {
         );
         assert_eq!(state.position_ms, 0);
 
-        // Repeat Off stops cleanly at duration.
         state.repeat = RepeatMode::Off;
         assert_eq!(state.advance_ms(15_000), AdvanceOutcome::Continue);
         assert_eq!(state.position_ms, 10_000);

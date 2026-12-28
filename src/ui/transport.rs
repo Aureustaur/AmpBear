@@ -1,13 +1,19 @@
 use egui::{
-    Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2,
+    Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
+    Vec2,
 };
 
+use crate::artwork::ArtCache;
 use crate::config::AppSettings;
-use crate::state::{LayoutState, PlaybackState, PlaybackStatus, SpotifyConnectionState};
-use crate::theme::{
-    self, ACCENT_AMBER, AMBER_BG, CHASSIS_BG, CHASSIS_RAISED, DARK_BEVEL, LCD_BG, LCD_DIM,
-    LCD_PILL_BG, LCD_PRIMARY, TEXT_MUTED, TEXT_PRIMARY,
+use crate::state::{
+    LayoutState, LibraryState, PlaybackState, PlaybackStatus, SpotifyConnectionState,
 };
+use crate::theme::{
+    self, ACCENT_AMBER, AMBER_BG, CHASSIS_RAISED, DARK_BEVEL, LCD_BG, LCD_DIM, LCD_PILL_BG,
+    LCD_PRIMARY, TEXT_MUTED, TEXT_PRIMARY,
+};
+use crate::ui::art::{self, ArtActions};
+use crate::ui::library::{self, LibraryActions};
 use crate::ui::settings::{self, SettingsActions};
 use crate::ui::visualizer::{self, VisualizerState};
 
@@ -26,6 +32,8 @@ pub struct DeckActions {
     pub dismiss_notice: bool,
     pub open_settings: bool,
     pub settings_actions: SettingsActions,
+    pub library_actions: LibraryActions,
+    pub art_actions: ArtActions,
     pub settings_changed: bool,
     pub settings_committed: bool,
 }
@@ -37,8 +45,12 @@ pub fn render(
     layout: &mut LayoutState,
     playback: &mut PlaybackState,
     settings: &mut AppSettings,
+    library: &mut LibraryState,
+    art_cache: &mut ArtCache,
     spotify_state: &SpotifyConnectionState,
     client_id_input: &mut String,
+    available_devices: &[String],
+    new_folder_input: &mut String,
     status_notice: Option<&str>,
     visualizer: &VisualizerState,
     marquee_text: &str,
@@ -71,10 +83,14 @@ pub fn render(
         render_docked_modules(
             ui,
             layout,
-            playback.status,
+            playback,
             settings,
+            library,
+            art_cache,
             spotify_state,
             client_id_input,
+            available_devices,
+            new_folder_input,
             visualizer,
             &mut actions,
         );
@@ -605,15 +621,19 @@ pub fn render_windowshade_bar(
 fn render_docked_modules(
     ui: &mut Ui,
     layout: &mut LayoutState,
-    status: PlaybackStatus,
+    playback: &PlaybackState,
     settings: &mut AppSettings,
+    library: &mut LibraryState,
+    art_cache: &mut ArtCache,
     spotify_state: &SpotifyConnectionState,
     client_id_input: &mut String,
+    available_devices: &[String],
+    new_folder_input: &mut String,
     visualizer: &VisualizerState,
     actions: &mut DeckActions,
 ) {
     if layout.show_visualizer {
-        let vis_label = match status {
+        let vis_label = match playback.status {
             PlaybackStatus::Playing => "LIVE 20-BAND",
             PlaybackStatus::Paused => "PAUSED",
             PlaybackStatus::Stopped => "IDLE",
@@ -622,56 +642,25 @@ fn render_docked_modules(
         ui.add_space(4.0);
     }
 
-    if layout.show_settings {
-        actions.settings_actions =
-            settings::render(ui, settings, layout, spotify_state, client_id_input);
+    if layout.show_library {
+        actions.library_actions = library::render(ui, library, spotify_state.is_connected());
         ui.add_space(4.0);
     }
 
-    render_phase4_placeholder(
-        ui,
-        layout.show_library,
-        "LIBRARY",
-        "Phase 4 — Playlists, Daily Mixes, Radio, and Local tabs",
-    );
-    render_phase4_placeholder(
-        ui,
-        layout.show_art,
-        "ALBUM ART",
-        "Phase 4 — High-res LRU cover cache & optional Canvas feed",
-    );
-}
-
-pub fn render_phase4_placeholder(ui: &mut Ui, visible: bool, title: &str, subtitle: &str) {
-    if !visible {
-        return;
+    if layout.show_art {
+        actions.art_actions = art::render(ui, &playback.track, art_cache, settings);
+        ui.add_space(4.0);
     }
-    let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 40.0), Sense::hover());
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        theme::paint_beveled_rect(painter, rect, LCD_BG, true);
-        painter.text(
-            Pos2::new(rect.left() + 10.0, rect.top() + 12.0),
-            Align2::LEFT_CENTER,
-            title,
-            FontId::monospace(9.5),
-            ACCENT_AMBER,
-        );
-        painter.text(
-            Pos2::new(rect.left() + 10.0, rect.top() + 26.0),
-            Align2::LEFT_CENTER,
-            subtitle,
-            FontId::monospace(9.5),
-            TEXT_MUTED,
-        );
-        painter.rect_stroke(
-            rect,
-            CornerRadius::same(2),
-            Stroke::new(1.0_f32, CHASSIS_BG),
-            StrokeKind::Inside,
+
+    if layout.show_settings {
+        actions.settings_actions = settings::render(
+            ui,
+            settings,
+            layout,
+            spotify_state,
+            client_id_input,
+            available_devices,
+            new_folder_input,
         );
     }
 }
-
-use egui::RichText;
